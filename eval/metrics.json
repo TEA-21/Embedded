@@ -1,0 +1,68 @@
+{
+  "seeds": 100,
+  "all_passed": true,
+  "kpis": {
+    "tpr": 1.0,
+    "fpr": 0.0,
+    "max_hot_path_us": 5153.0,
+    "p99_hot_path_us": 10.0,
+    "max_e2e_latency_ms": 65.5,
+    "ecdsa_savings": 1.0,
+    "peak_cbr": 0.11550000309944153,
+    "security_rejection_rate": 1.0,
+    "heap_allocs": 0,
+    "static_ram_bytes": 0
+  },
+  "scenarios": {
+    "S1": {
+      "tpr": 1.0,
+      "hits": 100,
+      "runs": 100,
+      "mean_latency_ms": 65.5
+    },
+    "S2": {
+      "tpr": 1.0,
+      "hits": 100,
+      "runs": 100,
+      "mean_latency_ms": 65.5
+    },
+    "S3": {
+      "fpr": 0.0,
+      "false_runs": 0,
+      "runs": 100
+    },
+    "S4": {
+      "tpr": 1.0,
+      "hits": 100,
+      "runs": 100,
+      "mean_latency_ms": 65.5
+    },
+    "S5": {
+      "fpr": 0.0,
+      "false_runs": 0,
+      "runs": 100
+    },
+    "S6_col": {
+      "tpr": 1.0,
+      "hits": 50,
+      "runs": 50,
+      "mean_latency_ms": 65.5
+    },
+    "S6_safe": {
+      "fpr": 0.0,
+      "false_runs": 0,
+      "runs": 50
+    },
+    "S7": {
+      "rx_packets": 100000,
+      "ecdsa_calls": 0,
+      "ecdsa_savings": 1.0,
+      "peak_cbr": 0.11550000309944153
+    },
+    "S8": {
+      "attack_packets": 20000,
+      "attack_corruptions": 0,
+      "rejection_rate": 1.0
+    }
+  }
+}

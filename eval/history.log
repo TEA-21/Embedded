@@ -1,0 +1,5 @@
+[2026-12-18T15:17:44] seeds=5 passed=False TPR=0.8824 FPR=0.2308 p99_hot=0.00us lat=65.50ms savings=1.0000 CBR=0.1155 sec=1.0000 heap=0 ram=0B
+[2026-12-18T15:19:22] seeds=100 passed=False TPR=0.8629 FPR=0.2520 p99_hot=0.00us lat=65.50ms savings=0.9986 CBR=0.1155 sec=1.0000 heap=0 ram=0B
+[2026-12-19T15:31:50] seeds=10 passed=False TPR=1.0000 FPR=0.0000 p99_hot=535.16us lat=65.50ms savings=1.0000 CBR=0.1155 sec=0.9980 heap=0 ram=0B
+[2026-12-19T15:33:18] seeds=10 passed=False TPR=1.0000 FPR=0.0000 p99_hot=56.82us lat=65.50ms savings=1.0000 CBR=0.1155 sec=1.0000 heap=0 ram=0B
+[2026-12-19T15:42:12] seeds=100 passed=True TPR=1.0000 FPR=0.0000 p99_hot=10.00us lat=65.50ms savings=1.0000 CBR=0.1155 sec=1.0000 heap=0 ram=0B

@@ -1,0 +1,11 @@
+.projectmem/events.jsonl
+.projectmem/watch.pid
+.projectmem/watch.log
+.projectmem/structure.json
+.agent/
+.codegraph/
+build/
+run.log
+__pycache__/
+*.pyc
+
