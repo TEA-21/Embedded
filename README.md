@@ -103,7 +103,7 @@ Values from `eval/metrics.json` (100 Monte Carlo seeds per scenario) and ESP32-S
 | --- | --- | --- |
 | TPR (`S1, S2, S4, S6_col`) | `>= 99.5%` | `100.0%` (`S1 100/100`, `S2 100/100`, `S4 100/100`, `S6_col 50/50`) |
 | FPR (`S3, S5, S6_safe`) | `<= 1.0%` | `0.0%` (`S3 0/100`, `S5 0/100`, `S6_safe 0/50`) |
-| Hot-path `p99` (`Steps 1–7`, host) | `< 50 us` | `10.0 us` (`max 5153.0 us` OS preemption spike) |
+| Hot-path `p99` (`Steps 1–7`, host) | `< 50 us` | `9.0 us` (`max 3753.0 us` OS preemption spike) |
 | End-to-end alert latency (`RF + 60 ms ECDSA`) | `< 100 ms` | `65.5 ms` |
 | Verify-on-demand ECDSA savings (`S7`) | `>= 80%` | `100.0%` (`0 / 100000` calls) |
 | Peak 1 s rolling CBR (`S7`) | `< 30%` | `11.55%` |

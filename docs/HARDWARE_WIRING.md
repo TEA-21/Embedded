@@ -1,6 +1,6 @@
 # Hardware Wiring, BOM & Bench Bring-Up Guide
 
-Reference bill of materials and GPIO wiring for running the `v2v_esp32s3` firmware on physical ESP32-S3 hardware. Pin assignments match the upcoming `Kconfig.projbuild` defaults in `firmware/main/`.
+Reference bill of materials and GPIO wiring for running the `v2v_esp32s3` firmware on physical ESP32-S3 hardware. Pin assignments match the `Kconfig.projbuild` defaults in `firmware/main/`.
 
 ## Reference BOM
 

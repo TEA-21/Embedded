@@ -3,7 +3,7 @@
 _Last updated: 2026-12-26_
 
 ## Project purpose
-Replace this placeholder with a concise description of what this project does, who it serves, and the main technologies or runtime assumptions.
+Zero-heap, bare-metal C++17 vehicle-to-vehicle (and drone 3D) collision warning engine targeting ESP32-S3 + SX1262 (865–867 MHz GFSK, 200 kbps), paired with a Python Monte Carlo simulator and real ESP-IDF v5.4 / QEMU verification harness.
 
 ## Recent issues
 - No issues logged yet.
@@ -13,6 +13,7 @@ Replace this placeholder with a concise description of what this project does, w
 
 ## Notes
 - New feature: Add ESP-IDF v5.4 ESP32-S3 firmware and real mbedTLS P-256 support [firmware/main/app_main.cpp]
+- New feature: Add CI, ATECC608C I2C framing, FreeRTOS runtime, and dual-node QEMU bridge [firmware/main/app_main.cpp]
 
 ## Key files
 - `firmware/main/app_main.cpp`
@@ -25,7 +26,12 @@ Replace this placeholder with a concise description of what this project does, w
 - `hal/esp32s3_sx1262/crypto_atecc_mbedtls.cpp`
 - `hal/esp32s3_sx1262/crypto_atecc_mbedtls.hpp`
 - `hal/esp32s3_sx1262/gnss_uart.cpp`
-- `v5.4`
+- `.github/workflows/ci.yml`
+- `README.md`
+- `core/tests/malloc_trap.cpp`
+- `docs/HARDWARE_WIRING.md`
+- `eval/history.log`
+- `eval/metrics.json`
 
 ## Open questions
 - None logged yet.

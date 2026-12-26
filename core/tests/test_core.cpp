@@ -304,12 +304,29 @@ int main() {
     test_neighbor_table_and_security();
     test_ttl_relay_and_congestion_and_zero_heap();
 
-    // Verify malloc_trap actually catches intentional allocation
+    // Verify malloc_trap actually catches intentional malloc/calloc/realloc allocations
     v2v_test::reset_hot_path_alloc_count();
     {
         v2v_test::HotPathAllocGuard guard;
         void* volatile p = std::malloc(16);
         std::free(p);
+    }
+    assert(v2v_test::hot_path_alloc_count() > 0);
+
+    v2v_test::reset_hot_path_alloc_count();
+    {
+        v2v_test::HotPathAllocGuard guard;
+        void* volatile p = std::calloc(2, 8);
+        std::free(p);
+    }
+    assert(v2v_test::hot_path_alloc_count() > 0);
+
+    v2v_test::reset_hot_path_alloc_count();
+    {
+        void* p = std::malloc(8);
+        v2v_test::HotPathAllocGuard guard;
+        void* volatile q = std::realloc(p, 32);
+        std::free(q ? q : p);
     }
     assert(v2v_test::hot_path_alloc_count() > 0);
     v2v_test::reset_hot_path_alloc_count();

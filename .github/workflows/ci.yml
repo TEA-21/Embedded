@@ -9,7 +9,7 @@ jobs:
   host-and-eval:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build and Python dependencies
         run: |
@@ -40,16 +40,16 @@ jobs:
           echo "Host libv2v_core.a .data+.bss = ${STATIC_BYTES} bytes"
           test "${STATIC_BYTES}" -lt 65536
 
-      - name: Run Monte Carlo KPI benchmark (25 seeds)
+      - name: Run Monte Carlo KPI benchmark (100 seeds)
         run: |
-          python3 eval/run_benchmarks.py --seeds 25
+          python3 eval/run_benchmarks.py --seeds 100
           python3 -c "import json, sys; m = json.load(open('eval/metrics.json')); print(json.dumps(m['kpis'], indent=2)); sys.exit(0 if m.get('all_passed') is True else 1)"
 
   esp32s3-firmware:
     runs-on: ubuntu-latest
     container: espressif/idf:v5.4
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build ESP32-S3 firmware
         run: |
@@ -74,3 +74,18 @@ jobs:
           STATIC_BYTES=$(xtensa-esp32s3-elf-size "${LIB}" | awk 'NR>1 {data+=$2; bss+=$3} END {print data+bss}')
           echo "Xtensa libv2v_core.a .data+.bss = ${STATIC_BYTES} bytes"
           test "${STATIC_BYTES}" -lt 65536
+
+      - name: Build VIRT_BRIDGE and run dual-node QEMU soak test
+        run: |
+          . "${IDF_PATH}/export.sh"
+          if ! command -v qemu-system-xtensa >/dev/null 2>&1; then
+            python3 "${IDF_PATH}/tools/idf_tools.py" install qemu-xtensa
+            . "${IDF_PATH}/export.sh"
+          fi
+          qemu-system-xtensa --version
+          cp firmware/sdkconfig.defaults /tmp/sdkconfig.defaults.virt
+          echo "CONFIG_V2V_RUN_MODE_VIRT_BRIDGE=y" >> /tmp/sdkconfig.defaults.virt
+          idf.py -C firmware -B "${PWD}/firmware/build_virt" -D SDKCONFIG="${PWD}/firmware/build_virt/sdkconfig" -D SDKCONFIG_DEFAULTS=/tmp/sdkconfig.defaults.virt set-target esp32s3
+          idf.py -C firmware -B "${PWD}/firmware/build_virt" -D SDKCONFIG="${PWD}/firmware/build_virt/sdkconfig" -D SDKCONFIG_DEFAULTS=/tmp/sdkconfig.defaults.virt build
+          (cd firmware/build_virt && esptool.py --chip esp32s3 merge_bin --fill-flash-size 4MB -o qemu_flash.bin @flash_args)
+          python3 sim/qemu_bridge.py --flash firmware/build_virt/qemu_flash.bin
