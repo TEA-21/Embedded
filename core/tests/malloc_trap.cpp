@@ -12,6 +12,15 @@
 #include <windows.h>
 #endif
 
+#if defined(__linux__) && defined(__GLIBC__)
+extern "C" {
+void* __libc_malloc(std::size_t) noexcept;
+void* __libc_calloc(std::size_t, std::size_t) noexcept;
+void* __libc_realloc(void*, std::size_t) noexcept;
+void __libc_free(void*) noexcept;
+}
+#endif
+
 namespace v2v_test {
 
 namespace {
@@ -23,8 +32,13 @@ std::atomic<bool> g_hooks_installed{false};
 using MallocFn = void* (*)(size_t);
 using FreeFn = void (*)(void*);
 
+#if defined(__linux__) && defined(__GLIBC__)
+MallocFn g_orig_malloc = &::__libc_malloc;
+FreeFn g_orig_free = &::__libc_free;
+#else
 MallocFn g_orig_malloc = &std::malloc;
 FreeFn g_orig_free = &std::free;
+#endif
 
 #ifdef _WIN32
 using CallocFn = void* (*)(size_t, size_t);
@@ -209,3 +223,30 @@ void operator delete(void* p, std::size_t) noexcept {
 void operator delete[](void* p, std::size_t) noexcept {
     v2v_test::g_orig_free(p);
 }
+
+#if defined(__linux__) && defined(__GLIBC__)
+extern "C" void* malloc(std::size_t sz) noexcept {
+    if (v2v_test::g_armed_depth.load(std::memory_order_relaxed) > 0) {
+        v2v_test::g_alloc_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    return __libc_malloc(sz);
+}
+
+extern "C" void* calloc(std::size_t n, std::size_t sz) noexcept {
+    if (v2v_test::g_armed_depth.load(std::memory_order_relaxed) > 0) {
+        v2v_test::g_alloc_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    return __libc_calloc(n, sz);
+}
+
+extern "C" void* realloc(void* p, std::size_t sz) noexcept {
+    if (v2v_test::g_armed_depth.load(std::memory_order_relaxed) > 0) {
+        v2v_test::g_alloc_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    return __libc_realloc(p, sz);
+}
+
+extern "C" void free(void* p) noexcept {
+    __libc_free(p);
+}
+#endif
