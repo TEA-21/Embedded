@@ -16,15 +16,32 @@ enum class CryptoBackend : uint8_t {
 class CryptoAteccMbedtls {
 public:
     bool init(CryptoBackend backend, i2c_master_dev_handle_t atecc_dev = nullptr);
+    bool generate_ephemeral_keypair(uint32_t pseudonym_id, uint8_t out_pubkey_65[65] = nullptr);
+    bool get_local_pubkey(uint8_t out_pubkey_65[65]) const;
+    bool register_peer_pubkey(uint32_t pseudonym_id, const uint8_t pubkey_65[65]);
     bool sign_packet(uint32_t pseudonym_id, v2v::V2VPacket* pkt);
     bool verify_packet(const v2v::V2VPacket* pkt);
     CryptoBackend backend() const { return backend_; }
 
 private:
+    static constexpr int kMaxPeerKeys = 8;
+
+    struct PeerKeyEntry {
+        bool used = false;
+        uint32_t pseudonym_id = 0;
+        uint8_t pubkey_65[65]{};
+    };
+
     bool hash_canonical_slice(const v2v::V2VPacket& pkt, uint8_t digest[32]);
+    const PeerKeyEntry* find_peer_key(uint32_t pseudonym_id) const;
 
     CryptoBackend backend_ = CryptoBackend::MbedTls;
     i2c_master_dev_handle_t atecc_dev_ = nullptr;
+    bool has_local_key_ = false;
+    uint32_t local_pseudonym_id_ = 0;
+    uint8_t local_priv_d_[32]{};
+    uint8_t local_pubkey_65_[65]{};
+    PeerKeyEntry peer_keys_[kMaxPeerKeys]{};
 };
 
 } // namespace v2v_esp32

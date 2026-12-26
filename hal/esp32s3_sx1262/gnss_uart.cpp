@@ -248,7 +248,7 @@ bool GnssUartParser::feed_bytes(const uint8_t* data, size_t len, v2v::VectorSamp
 
 bool GnssUartParser::poll_uart(uart_port_t uart_num, v2v::VectorSample* out_sample) {
     uint8_t tmp[64]{};
-    int n = mock_uart_read(uart_num, tmp, sizeof(tmp));
+    int n = uart_read_bytes(uart_num, tmp, sizeof(tmp), 0);
     if (n <= 0) {
         return false;
     }
