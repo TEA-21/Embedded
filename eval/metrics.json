@@ -4,8 +4,8 @@
   "kpis": {
     "tpr": 1.0,
     "fpr": 0.0,
-    "max_hot_path_us": 5153.0,
-    "p99_hot_path_us": 10.0,
+    "max_hot_path_us": 3753.0,
+    "p99_hot_path_us": 9.0,
     "max_e2e_latency_ms": 65.5,
     "ecdsa_savings": 1.0,
     "peak_cbr": 0.11550000309944153,

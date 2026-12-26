@@ -11,6 +11,21 @@
 
 namespace v2v_esp32 {
 
+uint16_t atecc_crc16(const uint8_t* data, size_t len) {
+    uint16_t crc = 0x0000;
+    for (size_t i = 0; i < len; ++i) {
+        for (uint8_t shift = 0x01; shift > 0x00; shift = static_cast<uint8_t>(shift << 1)) {
+            uint8_t data_bit = (data[i] & shift) ? 1U : 0U;
+            uint8_t crc_bit = static_cast<uint8_t>(crc >> 15);
+            crc = static_cast<uint16_t>(crc << 1);
+            if (data_bit != crc_bit) {
+                crc = static_cast<uint16_t>(crc ^ 0x8005U);
+            }
+        }
+    }
+    return crc;
+}
+
 #if defined(ESP_PLATFORM)
 namespace {
 
@@ -47,14 +62,65 @@ const CryptoAteccMbedtls::PeerKeyEntry* CryptoAteccMbedtls::find_peer_key(uint32
     return nullptr;
 }
 
+bool CryptoAteccMbedtls::atecc_transact(uint8_t opcode, uint8_t p1, uint16_t p2,
+                                        const uint8_t* data, size_t data_len,
+                                        uint8_t* resp_data, size_t expected_resp_len) {
+    if (!atecc_dev_ || (data_len > 0 && !data) || (expected_resp_len > 0 && !resp_data)) {
+        return false;
+    }
+    const size_t tx_len = data_len + 8;
+    const size_t rx_len = expected_resp_len + 3;
+    uint8_t tx[140]{};
+    uint8_t rx[72]{};
+    if (tx_len > sizeof(tx) || rx_len > sizeof(rx)) {
+        return false;
+    }
+
+    tx[0] = 0x03; // Command word address
+    tx[1] = static_cast<uint8_t>(data_len + 7);
+    tx[2] = opcode;
+    tx[3] = p1;
+    tx[4] = static_cast<uint8_t>(p2 & 0xFF);
+    tx[5] = static_cast<uint8_t>((p2 >> 8) & 0xFF);
+    if (data_len > 0) {
+        std::memcpy(tx + 6, data, data_len);
+    }
+    const uint16_t tx_crc = atecc_crc16(tx + 1, tx_len - 3);
+    tx[tx_len - 2] = static_cast<uint8_t>(tx_crc & 0xFF);
+    tx[tx_len - 1] = static_cast<uint8_t>((tx_crc >> 8) & 0xFF);
+
+    // Note: Real silicon bring-up adds wake pulse + per-opcode execution delay before read.
+    if (i2c_master_transmit_receive(atecc_dev_, tx, tx_len, rx, rx_len, 50) != ESP_OK) {
+        return false;
+    }
+    if (rx[0] != static_cast<uint8_t>(rx_len)) {
+        return false;
+    }
+    const uint16_t rx_crc = atecc_crc16(rx, expected_resp_len + 1);
+    const uint16_t rx_crc_wire = static_cast<uint16_t>(rx[expected_resp_len + 1]) |
+                                 static_cast<uint16_t>(static_cast<uint16_t>(rx[expected_resp_len + 2]) << 8);
+    if (rx_crc != rx_crc_wire) {
+        return false;
+    }
+    if (expected_resp_len > 0) {
+        std::memcpy(resp_data, rx + 1, expected_resp_len);
+    }
+    return true;
+}
+
 bool CryptoAteccMbedtls::register_peer_pubkey(uint32_t pseudonym_id, const uint8_t pubkey_65[65]) {
     if (!pubkey_65 || pubkey_65[0] != 0x04) {
+        return false;
+    }
+    uint8_t pub_digest[32]{};
+    if (mbedtls_sha256(pubkey_65, 65, pub_digest, 0) != 0) {
         return false;
     }
     int free_idx = -1;
     for (int i = 0; i < kMaxPeerKeys; ++i) {
         if (peer_keys_[i].used && peer_keys_[i].pseudonym_id == pseudonym_id) {
             std::memcpy(peer_keys_[i].pubkey_65, pubkey_65, 65);
+            std::memcpy(peer_keys_[i].cert_hash, pub_digest, 6);
             return true;
         }
         if (!peer_keys_[i].used && free_idx < 0) {
@@ -67,7 +133,18 @@ bool CryptoAteccMbedtls::register_peer_pubkey(uint32_t pseudonym_id, const uint8
     peer_keys_[free_idx].used = true;
     peer_keys_[free_idx].pseudonym_id = pseudonym_id;
     std::memcpy(peer_keys_[free_idx].pubkey_65, pubkey_65, 65);
+    std::memcpy(peer_keys_[free_idx].cert_hash, pub_digest, 6);
     return true;
+}
+
+bool CryptoAteccMbedtls::unregister_peer_pubkey(uint32_t pseudonym_id) {
+    for (int i = 0; i < kMaxPeerKeys; ++i) {
+        if (peer_keys_[i].used && peer_keys_[i].pseudonym_id == pseudonym_id) {
+            peer_keys_[i] = PeerKeyEntry{};
+            return true;
+        }
+    }
+    return false;
 }
 
 bool CryptoAteccMbedtls::get_local_pubkey(uint8_t out_pubkey_65[65]) const {
@@ -78,7 +155,41 @@ bool CryptoAteccMbedtls::get_local_pubkey(uint8_t out_pubkey_65[65]) const {
     return true;
 }
 
+bool CryptoAteccMbedtls::get_local_cert_hash(uint8_t out_hash[6]) const {
+    if (!has_local_key_ || !out_hash) {
+        return false;
+    }
+    uint8_t pub_digest[32]{};
+    if (mbedtls_sha256(local_pubkey_65_, sizeof(local_pubkey_65_), pub_digest, 0) != 0) {
+        return false;
+    }
+    std::memcpy(out_hash, pub_digest, 6);
+    return true;
+}
+
+bool CryptoAteccMbedtls::rotate_local_keypair(uint32_t old_pseudonym_id, uint32_t new_pseudonym_id,
+                                              uint8_t out_pubkey_65[65]) {
+    unregister_peer_pubkey(old_pseudonym_id);
+    return generate_ephemeral_keypair(new_pseudonym_id, out_pubkey_65);
+}
+
 bool CryptoAteccMbedtls::generate_ephemeral_keypair(uint32_t pseudonym_id, uint8_t out_pubkey_65[65]) {
+    if (backend_ == CryptoBackend::Atecc608c && atecc_dev_) {
+        uint8_t pub_xy[64]{};
+        if (!atecc_transact(0x40, 0x04, 0x0000, nullptr, 0, pub_xy, sizeof(pub_xy))) {
+            return false;
+        }
+        std::memset(local_priv_d_, 0, sizeof(local_priv_d_));
+        local_pubkey_65_[0] = 0x04;
+        std::memcpy(local_pubkey_65_ + 1, pub_xy, sizeof(pub_xy));
+        has_local_key_ = true;
+        local_pseudonym_id_ = pseudonym_id;
+        bool ok = register_peer_pubkey(pseudonym_id, local_pubkey_65_);
+        if (ok && out_pubkey_65) {
+            std::memcpy(out_pubkey_65, local_pubkey_65_, sizeof(local_pubkey_65_));
+        }
+        return ok;
+    }
 #if defined(ESP_PLATFORM)
     mbedtls_ecp_group grp;
     mbedtls_mpi d;
@@ -136,15 +247,13 @@ bool CryptoAteccMbedtls::sign_packet(uint32_t pseudonym_id, v2v::V2VPacket* pkt)
         return false;
     }
     if (backend_ == CryptoBackend::Atecc608c && atecc_dev_) {
-        // ATECC608C I2C SIGN command frame: [opcode=0x41, mode=0x80, key_slot=0x00,0x00, digest(32)]
-        uint8_t cmd[36]{};
-        cmd[0] = 0x41;
-        cmd[1] = 0x80;
-        std::memcpy(cmd + 4, digest, 32);
-        if (i2c_master_transmit_receive(atecc_dev_, cmd, sizeof(cmd), pkt->signature, 64, 50) == ESP_OK) {
+        uint8_t nonce_status = 0xFF;
+        if (atecc_transact(0x16, 0x03, 0x0000, digest, sizeof(digest), &nonce_status, 1) &&
+            nonce_status == 0x00 &&
+            atecc_transact(0x41, 0x80, 0x0000, nullptr, 0, pkt->signature, 64)) {
             return true;
         }
-        // Fallback to mbedTLS if hardware I2C returns error
+        // Fallback to mbedTLS / host mock if hardware I2C returns error.
     }
 #if defined(ESP_PLATFORM)
     if (!has_local_key_ && !generate_ephemeral_keypair(pseudonym_id)) {
@@ -174,6 +283,9 @@ bool CryptoAteccMbedtls::sign_packet(uint32_t pseudonym_id, v2v::V2VPacket* pkt)
     mbedtls_ecp_group_free(&grp);
     return ok;
 #else
+    if (!has_local_key_ && !generate_ephemeral_keypair(pseudonym_id)) {
+        return false;
+    }
     return mock_ecdsa_p256_sign(pseudonym_id, digest, pkt->signature) == 0;
 #endif
 }
@@ -182,27 +294,30 @@ bool CryptoAteccMbedtls::verify_packet(const v2v::V2VPacket* pkt) {
     if (!pkt) {
         return false;
     }
+    const PeerKeyEntry* entry = find_peer_key(pkt->pseudonym_id);
+    if (!entry) {
+        return false;
+    }
     uint8_t digest[32]{};
     if (!hash_canonical_slice(*pkt, digest)) {
         return false;
     }
     if (backend_ == CryptoBackend::Atecc608c && atecc_dev_) {
-        // ATECC608C I2C VERIFY command frame: [opcode=0x45, digest(32), sig(64)]
-        uint8_t cmd[97]{};
-        cmd[0] = 0x45;
-        std::memcpy(cmd + 1, digest, 32);
-        std::memcpy(cmd + 33, pkt->signature, 64);
-        uint8_t resp = 0xFF;
-        if (i2c_master_transmit_receive(atecc_dev_, cmd, sizeof(cmd), &resp, 1, 50) == ESP_OK) {
-            return resp == 0x00;
+        uint8_t nonce_status = 0xFF;
+        if (!atecc_transact(0x16, 0x03, 0x0000, digest, sizeof(digest), &nonce_status, 1) ||
+            nonce_status != 0x00) {
+            return false;
+        }
+        uint8_t verify_data[128]{};
+        std::memcpy(verify_data, pkt->signature, 64);
+        std::memcpy(verify_data + 64, entry->pubkey_65 + 1, 64);
+        uint8_t verify_status = 0xFF;
+        if (atecc_transact(0x45, 0x02, 0x0004, verify_data, sizeof(verify_data), &verify_status, 1)) {
+            return verify_status == 0x00;
         }
         return false;
     }
 #if defined(ESP_PLATFORM)
-    const PeerKeyEntry* entry = find_peer_key(pkt->pseudonym_id);
-    if (!entry) {
-        return false;
-    }
     mbedtls_ecp_group grp;
     mbedtls_ecp_point Q;
     mbedtls_mpi r;

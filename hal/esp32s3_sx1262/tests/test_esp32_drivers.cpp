@@ -194,12 +194,153 @@ void test_imu_baro_and_crypto_hal() {
     engine.init(0xAABBCCDDU, v2v::V2VConfig{}, ops);
 }
 
+struct MockAteccState {
+    uint8_t temp_key[32]{};
+    uint8_t slot0_pub_xy[64]{};
+    uint8_t last_sig[64]{};
+    bool corrupt_next_crc = false;
+    int tx_count = 0;
+    uint8_t last_opcode = 0;
+};
+
+int mock_atecc_wr_rd(void* ctx, const uint8_t* wr, size_t wr_len, uint8_t* rd, size_t rd_len) {
+    auto* st = static_cast<MockAteccState*>(ctx);
+    if (!wr || !rd || wr_len < 8 || rd_len < 4) return ESP_FAIL;
+    if (wr[0] != 0x03 || wr[1] != static_cast<uint8_t>(wr_len - 1)) return ESP_FAIL;
+
+    const uint16_t exp_crc = v2v_esp32::atecc_crc16(wr + 1, wr_len - 3);
+    const uint16_t wire_crc = static_cast<uint16_t>(wr[wr_len - 2]) |
+                              static_cast<uint16_t>(static_cast<uint16_t>(wr[wr_len - 1]) << 8);
+    if (exp_crc != wire_crc) return ESP_FAIL;
+
+    const uint8_t opcode = wr[2];
+    st->last_opcode = opcode;
+    ++st->tx_count;
+
+    size_t payload_len = 0;
+    if (opcode == 0x40) { // GENKEY
+        if (wr[3] != 0x04 || rd_len != 67) return ESP_FAIL;
+        for (size_t i = 0; i < 64; ++i) st->slot0_pub_xy[i] = static_cast<uint8_t>(0x10 + i);
+        std::memcpy(rd + 1, st->slot0_pub_xy, 64);
+        payload_len = 64;
+    } else if (opcode == 0x16) { // NONCE pass-through
+        if (wr[3] != 0x03 || wr_len != 40 || rd_len != 4) return ESP_FAIL;
+        std::memcpy(st->temp_key, wr + 6, 32);
+        rd[1] = 0x00;
+        payload_len = 1;
+    } else if (opcode == 0x41) { // SIGN
+        if (wr[3] != 0x80 || rd_len != 67) return ESP_FAIL;
+        for (size_t i = 0; i < 32; ++i) {
+            st->last_sig[i] = static_cast<uint8_t>(st->temp_key[i] ^ st->slot0_pub_xy[i]);
+            st->last_sig[32 + i] = static_cast<uint8_t>(st->temp_key[i] ^ st->slot0_pub_xy[32 + i]);
+        }
+        std::memcpy(rd + 1, st->last_sig, 64);
+        payload_len = 64;
+    } else if (opcode == 0x45) { // VERIFY external
+        if (wr[3] != 0x02 || wr_len != 136 || rd_len != 4) return ESP_FAIL;
+        const uint8_t* sig = wr + 6;
+        const uint8_t* pub_xy = wr + 70;
+        bool match = true;
+        for (size_t i = 0; i < 32; ++i) {
+            uint8_t e0 = static_cast<uint8_t>(st->temp_key[i] ^ pub_xy[i]);
+            uint8_t e1 = static_cast<uint8_t>(st->temp_key[i] ^ pub_xy[32 + i]);
+            if (sig[i] != e0 || sig[32 + i] != e1) match = false;
+        }
+        rd[1] = match ? 0x00 : 0x01;
+        payload_len = 1;
+    } else {
+        return ESP_FAIL;
+    }
+
+    rd[0] = static_cast<uint8_t>(payload_len + 3);
+    uint16_t rcrc = v2v_esp32::atecc_crc16(rd, payload_len + 1);
+    if (st->corrupt_next_crc) {
+        rcrc ^= 0x00FFU;
+        st->corrupt_next_crc = false;
+    }
+    rd[payload_len + 1] = static_cast<uint8_t>(rcrc & 0xFF);
+    rd[payload_len + 2] = static_cast<uint8_t>((rcrc >> 8) & 0xFF);
+    return ESP_OK;
+}
+
+void test_atecc608c_framing_and_rotation() {
+    MockAteccState atecc{};
+    i2c_master_dev_handle_t_impl atecc_dev{&atecc, nullptr, &mock_atecc_wr_rd};
+
+    v2v_esp32::CryptoAteccMbedtls hw;
+    assert(hw.init(v2v_esp32::CryptoBackend::Atecc608c, &atecc_dev));
+
+    uint8_t pub[65]{};
+    assert(hw.generate_ephemeral_keypair(0x11111111U, pub));
+    assert(pub[0] == 0x04 && pub[1] == 0x10 && pub[64] == 0x4F);
+    assert(atecc.last_opcode == 0x40);
+
+    uint8_t cert_hash[6]{};
+    assert(hw.get_local_cert_hash(cert_hash));
+
+    v2v::V2VPacket pkt{};
+    pkt.version_flags = v2v::pack_version_flags(1, false, true);
+    pkt.pseudonym_id = 0x11111111U;
+    pkt.seq_num = 1;
+    pkt.timestamp_ms = 20000U;
+    assert(hw.sign_packet(pkt.pseudonym_id, &pkt));
+    assert(atecc.last_opcode == 0x41);
+    assert(hw.verify_packet(&pkt));
+    assert(atecc.last_opcode == 0x45);
+
+    // Corrupted signature fails VERIFY
+    pkt.signature[0] ^= 0x01;
+    assert(!hw.verify_packet(&pkt));
+    pkt.signature[0] ^= 0x01;
+
+    // Corrupted response CRC on VERIFY and GENKEY must fail
+    atecc.corrupt_next_crc = true;
+    assert(!hw.verify_packet(&pkt));
+    atecc.corrupt_next_crc = true;
+    assert(!hw.generate_ephemeral_keypair(0x33333333U));
+
+    // Unregister rejects peer
+    assert(hw.unregister_peer_pubkey(0x11111111U));
+    assert(!hw.unregister_peer_pubkey(0x11111111U));
+    assert(!hw.verify_packet(&pkt));
+
+    // Host MbedTls mock registry parity + pseudonym rotation
+    v2v_esp32::CryptoAteccMbedtls sw;
+    assert(sw.init(v2v_esp32::CryptoBackend::MbedTls));
+    v2v::V2VPacket old_pkt{};
+    old_pkt.version_flags = v2v::pack_version_flags(1, false, false);
+    old_pkt.pseudonym_id = 0x44440001U;
+    old_pkt.seq_num = 10;
+    assert(sw.sign_packet(old_pkt.pseudonym_id, &old_pkt));
+    assert(sw.verify_packet(&old_pkt));
+
+    uint8_t new_pub[65]{};
+    assert(sw.rotate_local_keypair(0x44440001U, 0x44440002U, new_pub));
+    assert(new_pub[0] == 0x04);
+    assert(!sw.verify_packet(&old_pkt)); // old ID evicted
+
+    v2v::V2VPacket new_pkt = old_pkt;
+    new_pkt.pseudonym_id = 0x44440002U;
+    assert(sw.sign_packet(new_pkt.pseudonym_id, &new_pkt));
+    assert(sw.verify_packet(&new_pkt));
+
+    // Verify 32-slot peer registry capacity
+    uint8_t dummy_pub[65]{};
+    dummy_pub[0] = 0x04;
+    for (uint32_t i = 0; i < 31; ++i) {
+        dummy_pub[1] = static_cast<uint8_t>(i);
+        assert(sw.register_peer_pubkey(0x50000000U + i, dummy_pub));
+    }
+    assert(!sw.register_peer_pubkey(0x60000000U, dummy_pub)); // 33rd rejected
+}
+
 } // namespace
 
 int main() {
     test_sx1262_sequence();
     test_gnss_nmea_and_ubx();
     test_imu_baro_and_crypto_hal();
+    test_atecc608c_framing_and_rotation();
     std::printf("ALL_TEST_ESP32_HAL_PASSED\n");
     return 0;
 }

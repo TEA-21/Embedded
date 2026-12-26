@@ -9,5 +9,6 @@ run.log
 __pycache__/
 *.pyc
 firmware/build/
+firmware/build_*/
 firmware/sdkconfig
 

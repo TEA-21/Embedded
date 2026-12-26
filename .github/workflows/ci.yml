@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  host-and-eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ binutils python3 python3-numpy python3-scipy
+
+      - name: Configure and build host targets
+        run: |
+          cmake -S . -B build -G Ninja
+          cmake --build build
+
+      - name: Run C++ unit tests
+        run: |
+          ./build/test_core
+          ./build/test_esp32_hal
+
+      - name: Audit v2v_core zero-heap invariant
+        run: |
+          if nm -u -C build/libv2v_core.a | grep -E '\b(malloc|calloc|realloc|free|operator new|operator delete)\b'; then
+            echo "ERROR: Forbidden heap symbol found in build/libv2v_core.a"
+            exit 1
+          fi
+
+      - name: Audit v2v_core static RAM budget
+        run: |
+          size build/libv2v_core.a
+          STATIC_BYTES=$(size build/libv2v_core.a | awk 'NR>1 {data+=$2; bss+=$3} END {print data+bss}')
+          echo "Host libv2v_core.a .data+.bss = ${STATIC_BYTES} bytes"
+          test "${STATIC_BYTES}" -lt 65536
+
+      - name: Run Monte Carlo KPI benchmark (25 seeds)
+        run: |
+          python3 eval/run_benchmarks.py --seeds 25
+          python3 -c "import json, sys; m = json.load(open('eval/metrics.json')); print(json.dumps(m['kpis'], indent=2)); sys.exit(0 if m.get('all_passed') is True else 1)"
+
+  esp32s3-firmware:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.4
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build ESP32-S3 firmware
+        run: |
+          . "${IDF_PATH}/export.sh"
+          idf.py -C firmware set-target esp32s3
+          idf.py -C firmware build
+
+      - name: Audit Xtensa v2v_core zero-heap invariant
+        run: |
+          . "${IDF_PATH}/export.sh"
+          LIB="firmware/build/esp-idf/v2v_core/libv2v_core.a"
+          if xtensa-esp32s3-elf-nm -u -C "${LIB}" | grep -E '\b(malloc|calloc|realloc|free|operator new|operator delete)\b'; then
+            echo "ERROR: Forbidden heap symbol found in ${LIB}"
+            exit 1
+          fi
+
+      - name: Audit Xtensa v2v_core static RAM budget
+        run: |
+          . "${IDF_PATH}/export.sh"
+          LIB="firmware/build/esp-idf/v2v_core/libv2v_core.a"
+          xtensa-esp32s3-elf-size "${LIB}"
+          STATIC_BYTES=$(xtensa-esp32s3-elf-size "${LIB}" | awk 'NR>1 {data+=$2; bss+=$3} END {print data+bss}')
+          echo "Xtensa libv2v_core.a .data+.bss = ${STATIC_BYTES} bytes"
+          test "${STATIC_BYTES}" -lt 65536

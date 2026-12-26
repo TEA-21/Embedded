@@ -21,14 +21,17 @@ std::atomic<uint64_t> g_alloc_count{0};
 std::atomic<bool> g_hooks_installed{false};
 
 using MallocFn = void* (*)(size_t);
-using CallocFn = void* (*)(size_t, size_t);
-using ReallocFn = void* (*)(void*, size_t);
 using FreeFn = void (*)(void*);
 
 MallocFn g_orig_malloc = &std::malloc;
+FreeFn g_orig_free = &std::free;
+
+#ifdef _WIN32
+using CallocFn = void* (*)(size_t, size_t);
+using ReallocFn = void* (*)(void*, size_t);
+
 CallocFn g_orig_calloc = &std::calloc;
 ReallocFn g_orig_realloc = &std::realloc;
-FreeFn g_orig_free = &std::free;
 
 void* hooked_malloc(size_t sz) {
     if (g_armed_depth.load(std::memory_order_relaxed) > 0) {
@@ -50,6 +53,7 @@ void* hooked_realloc(void* p, size_t sz) {
     }
     return g_orig_realloc(p, sz);
 }
+#endif
 
 #ifdef _WIN32
 bool is_crt_heap_dll(const char* name) {
