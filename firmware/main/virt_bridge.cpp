@@ -178,7 +178,7 @@ void handle_message(uint8_t msg_type, const uint8_t* payload, size_t len) {
             return;
         }
         const uint32_t node_id = read_le_u32(payload);
-        g_ctx = v2v_esp32::Esp32HalContext{};
+        g_ctx.reset();
         v2v_esp32::esp32_hal_bind(&g_ctx, &g_ops);
         g_ops.now_ms = &bridge_now_ms;
         g_ops.radio_tx = &bridge_radio_tx;

@@ -67,9 +67,11 @@ bool Sx1262Driver::init(spi_device_handle_t spi, uint32_t freq_hz, uint32_t bitr
     const uint8_t pa_cfg[] = {kCmdSetPaConfig, 0x04, 0x07, 0x00, 0x01};
     if (!write_cmd(pa_cfg, nullptr, sizeof(pa_cfg))) return false;
 
-    // 5. Modulation params: 200 kbps GFSK, BT=0.5 (0x09), RX BW=467kHz (0x09), fdev=100kHz
-    const uint32_t br = bitrate_to_br(bitrate_bps);
-    const uint32_t fdev = freq_to_pll(100000U);
+    // 5. Modulation params: GFSK, BT=0.5 (0x09), RX BW=467kHz (0x09), fdev=75kHz (>=250kbps) or 100kHz
+    const uint32_t eff_br = (bitrate_bps == 0) ? kDefaultBitrateBps : bitrate_bps;
+    const uint32_t fdev_hz = (eff_br >= 250000U) ? 75000U : 100000U;
+    const uint32_t br = bitrate_to_br(eff_br);
+    const uint32_t fdev = freq_to_pll(fdev_hz);
     const uint8_t mod_params[] = {
         kCmdSetModulationParams,
         static_cast<uint8_t>((br >> 16) & 0xFF),
@@ -129,6 +131,27 @@ bool Sx1262Driver::set_tx_power_dbm(int8_t tx_power_dbm) {
     return true;
 }
 
+bool Sx1262Driver::read_rssi_inst_dbm(int16_t* out_rssi_dbm) {
+    if (!initialized_ || !out_rssi_dbm) {
+        return false;
+    }
+    const uint8_t tx[] = {kCmdGetRssiInst, 0x00, 0x00};
+    uint8_t rx[3]{};
+    if (!write_cmd(tx, rx, sizeof(tx))) {
+        return false;
+    }
+    *out_rssi_dbm = static_cast<int16_t>(-static_cast<int16_t>(rx[2]) / 2);
+    return true;
+}
+
+bool Sx1262Driver::is_channel_clear(int16_t cca_thresh_dbm) {
+    int16_t rssi_dbm = 0;
+    if (!read_rssi_inst_dbm(&rssi_dbm)) {
+        return false;
+    }
+    return rssi_dbm < cca_thresh_dbm;
+}
+
 bool Sx1262Driver::transmit_frame(const uint8_t* data, uint16_t len, int8_t tx_power_dbm) {
     if (!initialized_ || !data || len != kV2vFrameLen) {
         return false;
@@ -148,6 +171,23 @@ bool Sx1262Driver::transmit_frame(const uint8_t* data, uint16_t len, int8_t tx_p
     // SetTx with timeout 0 (no timeout / single TX)
     const uint8_t set_tx[] = {kCmdSetTx, 0x00, 0x00, 0x00};
     return write_cmd(set_tx, nullptr, sizeof(set_tx));
+}
+
+bool Sx1262Driver::transmit_frame_lbt(const uint8_t* data, uint16_t len, int8_t tx_power_dbm,
+                                      int16_t cca_thresh_dbm, uint8_t max_attempts,
+                                      void (*backoff_fn)(void*, uint32_t), void* backoff_ctx) {
+    if (!initialized_ || !data || len != kV2vFrameLen || max_attempts == 0) {
+        return false;
+    }
+    for (uint8_t attempt = 0; attempt < max_attempts; ++attempt) {
+        if (is_channel_clear(cca_thresh_dbm)) {
+            return transmit_frame(data, len, tx_power_dbm);
+        }
+        if (static_cast<uint8_t>(attempt + 1U) < max_attempts && backoff_fn) {
+            backoff_fn(backoff_ctx, 1U + (attempt % 4U));
+        }
+    }
+    return false;
 }
 
 bool Sx1262Driver::start_rx() {

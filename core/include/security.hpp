@@ -18,7 +18,7 @@ bool check_scalar_plausibility(const V2VPacket& pkt, const NeighborEntry* prior,
 
 class NegativeCryptoCache {
 public:
-    static constexpr int kCapacity = 16;
+    static constexpr int kCapacity = 32;
     static constexpr int32_t kTtlMs = 200;
 
     void reset();

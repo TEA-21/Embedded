@@ -42,6 +42,16 @@ menu "SX1262 SPI2 Pinout"
     config V2V_SX1262_DIO1_GPIO
         int "SX1262 DIO1 IRQ GPIO"
         default 8
+
+    config V2V_SX1262_BITRATE_BPS
+        int "SX1262 GFSK bitrate (bps)"
+        range 1200 300000
+        default 300000
+
+    config V2V_LBT_CCA_THRESH_DBM
+        int "LBT clear-channel assessment RSSI threshold (dBm)"
+        range -120 -40
+        default -85
 endmenu
 
 menu "GNSS UART Pinout"

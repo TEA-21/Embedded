@@ -8,10 +8,10 @@ namespace v2v {
 
 class CongestionController {
 public:
-    static constexpr int kAirtimeCap = 128;
-    static constexpr int kSenderCap = 64;
+    static constexpr int kAirtimeCap = 256;
+    static constexpr int kSenderCap = 128;
     static constexpr int32_t kWindowMs = 1000;
-    static constexpr float kPacketAirtimeMs = 5.5f;
+    static constexpr float kPacketAirtimeMs = 3.7f;
 
     void reset();
     void record_airtime(uint32_t now_ms);

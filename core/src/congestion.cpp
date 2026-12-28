@@ -106,7 +106,13 @@ int8_t CongestionController::tx_power_dbm(uint32_t now_ms, const V2VConfig& cfg)
     if (n <= cfg.n_active_power_thresh + 6) {
         return 14;
     }
-    return 10;
+    if (n <= cfg.n_active_power_thresh + 14) {
+        return 10;
+    }
+    if (n <= cfg.n_active_power_thresh + 26) {
+        return 4;
+    }
+    return 0;
 }
 
 } // namespace v2v

@@ -6,31 +6,56 @@
 #include "driver/uart.h"
 #include "esp32_hal.hpp"
 #include "esp_attr.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include "v2v_engine.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace v2v_esp32 {
 namespace {
 
 constexpr uint32_t kSensorStackBytes = 4096U;
-constexpr uint32_t kRadioRxStackBytes = 12288U;
+constexpr uint32_t kRadioRxStackBytes = 8192U;
+constexpr uint32_t kCryptoVerifyStackBytes = 12288U;
 constexpr uint32_t kTxAlertStackBytes = 12288U;
+constexpr UBaseType_t kVerifyQueueDepth = 8U;
 constexpr uint32_t kAlertAutoClearMs = 1500U;
+constexpr uint32_t kTxInFlightTimeoutMs = 20U;
 
 static Esp32HalContext g_ctx{};
 static v2v::V2VHalOps g_ops{};
 static v2v::V2VEngine g_engine{};
 
-static StaticSemaphore_t g_mutex_buf{};
+// Three independent mutexes — NEVER acquired simultaneously (zero-deadlock invariant).
+static StaticSemaphore_t g_engine_mutex_buf{};
 static SemaphoreHandle_t g_engine_mutex = nullptr;
+
+static StaticSemaphore_t g_radio_mutex_buf{};
+static SemaphoreHandle_t g_radio_mutex = nullptr;
+
+static StaticSemaphore_t g_crypto_mutex_buf{};
+static SemaphoreHandle_t g_crypto_mutex = nullptr;
+
+static StaticQueue_t g_verify_queue_buf{};
+static uint8_t g_verify_queue_storage[kVerifyQueueDepth * sizeof(v2v::RxHotpathCandidate)]{};
+static QueueHandle_t g_verify_queue = nullptr;
+
+// Protected strictly by g_radio_mutex.
+static bool g_tx_in_flight = false;
+static uint32_t g_tx_start_ms = 0U;
+
+static std::atomic<uint32_t> g_verify_drop_count{0U};
 
 static StaticTask_t g_sensor_tcb{};
 static StackType_t g_sensor_stack[kSensorStackBytes];
@@ -39,8 +64,12 @@ static StaticTask_t g_rx_tcb{};
 static StackType_t g_rx_stack[kRadioRxStackBytes];
 static TaskHandle_t g_rx_task_handle = nullptr;
 
+static StaticTask_t g_crypto_tcb{};
+static StackType_t g_crypto_stack[kCryptoVerifyStackBytes];
+
 static StaticTask_t g_tx_tcb{};
 static StackType_t g_tx_stack[kTxAlertStackBytes];
+static TaskHandle_t g_tx_task_handle = nullptr;
 
 inline uint32_t get_now_ms() {
     return static_cast<uint32_t>(esp_timer_get_time() / 1000LL);
@@ -80,12 +109,59 @@ void update_alert_pattern(v2v::AlertLevel level, uint32_t now_ms) {
     }
 }
 
+// Called exclusively by tx_alert_task (single GPIO owner).
+void refresh_alert_outputs(uint32_t& prev_alert_count,
+                           uint32_t& last_alert_ms,
+                           v2v::AlertLevel& active_level) {
+    const uint32_t now_ms = get_now_ms();
+    uint32_t alert_count = prev_alert_count;
+    v2v::AlertLevel latest_level = v2v::AlertLevel::None;
+
+    if (xSemaphoreTake(g_engine_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        alert_count = g_ctx.alert_count;
+        latest_level = g_ctx.last_alert_level;
+        xSemaphoreGive(g_engine_mutex);
+    }
+
+    if (alert_count != prev_alert_count) {
+        prev_alert_count = alert_count;
+        last_alert_ms = now_ms;
+        active_level = latest_level;
+    } else if (active_level != v2v::AlertLevel::None &&
+               static_cast<int32_t>(now_ms - last_alert_ms) >
+                   static_cast<int32_t>(kAlertAutoClearMs)) {
+        active_level = v2v::AlertLevel::None;
+    }
+
+    update_alert_pattern(active_level, now_ms);
+}
+
 void sensor_task(void* /*arg*/) {
     const auto uart_port = static_cast<uart_port_t>(CONFIG_V2V_GNSS_UART_NUM);
     TickType_t last_wake = xTaskGetTickCount();
     const TickType_t period = pdMS_TO_TICKS(10); // 100 Hz
 
+    int64_t prev_us = 0;
+    bool has_prev = false;
+    int64_t max_ekf_jitter_us = 0;
+    uint32_t missed_ticks = 0U;
+    uint32_t tick_count = 0U;
+
     for (;;) {
+        const int64_t now_us = esp_timer_get_time();
+        if (has_prev) {
+            const int64_t dt_us = now_us - prev_us;
+            const int64_t jitter_us = std::llabs(dt_us - 10000LL);
+            if (jitter_us > max_ekf_jitter_us) {
+                max_ekf_jitter_us = jitter_us;
+            }
+            if (dt_us > 15000LL) {
+                ++missed_ticks;
+            }
+        }
+        prev_us = now_us;
+        has_prev = true;
+
         v2v::VectorSample sample{};
         v2v::VectorSample gnss_sample{};
         const bool ok_imu = g_ctx.imu_baro.sample_into(&sample);
@@ -106,10 +182,21 @@ void sensor_task(void* /*arg*/) {
                                   : get_now_ms();
 
         if (ok_imu || ok_gnss || sample.baro_valid) {
-            if (xSemaphoreTake(g_engine_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            if (xSemaphoreTake(g_engine_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
                 g_engine.step_sensors(sample);
                 xSemaphoreGive(g_engine_mutex);
             }
+        }
+
+        ++tick_count;
+        if (tick_count >= 500U) {
+            const uint32_t drops = g_verify_drop_count.load(std::memory_order_relaxed);
+            std::printf("STAT: ekf_max_jitter_us=%" PRId64 " ekf_missed=%" PRIu32
+                        " verify_drops=%" PRIu32 "\n",
+                        max_ekf_jitter_us, missed_ticks, drops);
+            max_ekf_jitter_us = 0;
+            missed_ticks = 0U;
+            tick_count = 0U;
         }
 
         vTaskDelayUntil(&last_wake, period);
@@ -126,22 +213,75 @@ void radio_rx_task(void* /*arg*/) {
             continue;
         }
 
-        if (xSemaphoreTake(g_engine_mutex, portMAX_DELAY) == pdTRUE) {
+        bool got_frame = false;
+        if (xSemaphoreTake(g_radio_mutex, portMAX_DELAY) == pdTRUE) {
             uint16_t irq = 0;
             if (g_ctx.radio.handle_dio1_irq(&irq)) {
+                if ((irq & kIrqTxDone) != 0U) {
+                    g_tx_in_flight = false;
+                }
                 if ((irq & kIrqRxDone) != 0U) {
                     uint16_t len = 0;
                     if (g_ctx.radio.read_rx_frame(raw_buf, &len) && len == sizeof(pkt)) {
                         std::memcpy(&pkt, raw_buf, sizeof(pkt));
-                        (void)g_engine.on_rx(pkt, get_now_ms());
+                        got_frame = true;
                     }
                 }
                 if ((irq & static_cast<uint16_t>(kIrqRxDone | kIrqTxDone | kIrqCrcErr)) != 0U) {
-                    // SX1262 returns to Standby after TX/RX; re-arm continuous RX.
+                    // SX1262 returns to Standby after TX/RX/CRC error; re-arm continuous RX.
                     (void)g_ctx.radio.start_rx();
                 }
             }
+            xSemaphoreGive(g_radio_mutex);
+        }
+
+        if (got_frame) {
+            const uint32_t rx_ms = get_now_ms();
+            v2v::RxHotpathCandidate cand{};
+            if (xSemaphoreTake(g_engine_mutex, portMAX_DELAY) == pdTRUE) {
+                cand = g_engine.evaluate_rx_hotpath(pkt, rx_ms);
+                xSemaphoreGive(g_engine_mutex);
+            }
+            if (cand.needs_verify) {
+                if (xQueueSend(g_verify_queue, &cand, 0) != pdTRUE) {
+                    g_verify_drop_count.fetch_add(1U, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+}
+
+void crypto_verify_task(void* /*arg*/) {
+    v2v::RxHotpathCandidate cand{};
+    uint8_t pubkey_65[65]{};
+
+    for (;;) {
+        if (xQueueReceive(g_verify_queue, &cand, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        bool sig_ok = false;
+        if (xSemaphoreTake(g_crypto_mutex, portMAX_DELAY) == pdTRUE) {
+            if (g_ctx.crypto.backend() == CryptoBackend::MbedTls) {
+                const bool found =
+                    g_ctx.crypto.lookup_peer_pubkey(cand.pkt.pseudonym_id, pubkey_65);
+                xSemaphoreGive(g_crypto_mutex);
+                sig_ok = found &&
+                         g_ctx.crypto.verify_packet_mbedtls_with_pubkey(&cand.pkt, pubkey_65);
+            } else {
+                sig_ok = g_ctx.crypto.verify_packet(&cand.pkt);
+                xSemaphoreGive(g_crypto_mutex);
+            }
+        }
+
+        v2v::RxAlertResult res{};
+        if (xSemaphoreTake(g_engine_mutex, portMAX_DELAY) == pdTRUE) {
+            res = g_engine.finalize_rx_verified(cand, sig_ok, get_now_ms());
             xSemaphoreGive(g_engine_mutex);
+        }
+
+        if (res.triggered && g_tx_task_handle != nullptr) {
+            xTaskNotifyGive(g_tx_task_handle);
         }
     }
 }
@@ -151,30 +291,86 @@ void tx_alert_task(void* /*arg*/) {
     uint32_t last_alert_ms = 0U;
     v2v::AlertLevel active_level = v2v::AlertLevel::None;
 
-    for (;;) {
-        const uint32_t now_ms = get_now_ms();
-        uint32_t alert_count = prev_alert_count;
-        v2v::AlertLevel latest_level = v2v::AlertLevel::None;
+    v2v::TxPreparedFrame tx_frame{};
+    uint8_t priv_d[32]{};
 
-        if (xSemaphoreTake(g_engine_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-            (void)g_engine.poll_tx(now_ms);
-            alert_count = g_ctx.alert_count;
-            latest_level = g_ctx.last_alert_level;
+    for (;;) {
+        // Pre-TX alert refresh: immediate < 1 ms buzzer/LED actuation when woken by crypto_verify_task.
+        refresh_alert_outputs(prev_alert_count, last_alert_ms, active_level);
+
+        const uint32_t now_ms = get_now_ms();
+        bool has_tx = false;
+        if (xSemaphoreTake(g_engine_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+            has_tx = g_engine.prepare_tx_frame(now_ms, &tx_frame);
             xSemaphoreGive(g_engine_mutex);
         }
 
-        if (alert_count != prev_alert_count) {
-            prev_alert_count = alert_count;
-            last_alert_ms = now_ms;
-            active_level = latest_level;
-        } else if (active_level != v2v::AlertLevel::None &&
-                   static_cast<int32_t>(now_ms - last_alert_ms) >
-                       static_cast<int32_t>(kAlertAutoClearMs)) {
-            active_level = v2v::AlertLevel::None;
+        if (has_tx) {
+            bool ready_to_tx = true;
+            if (tx_frame.needs_sign) {
+                ready_to_tx = false;
+                if (xSemaphoreTake(g_crypto_mutex, portMAX_DELAY) == pdTRUE) {
+                    if (g_ctx.crypto.backend() == CryptoBackend::MbedTls) {
+                        const bool has_key = g_ctx.crypto.snapshot_local_privkey(priv_d);
+                        xSemaphoreGive(g_crypto_mutex);
+                        ready_to_tx =
+                            has_key &&
+                            g_ctx.crypto.sign_packet_mbedtls_with_privkey(
+                                tx_frame.pkt.pseudonym_id, priv_d, &tx_frame.pkt);
+                    } else {
+                        ready_to_tx =
+                            g_ctx.crypto.sign_packet(tx_frame.pkt.pseudonym_id, &tx_frame.pkt);
+                        xSemaphoreGive(g_crypto_mutex);
+                    }
+                }
+            }
+
+            if (ready_to_tx) {
+                bool tx_ok = false;
+                for (uint8_t attempt = 0; attempt < 3U; ++attempt) {
+                    if (xSemaphoreTake(g_radio_mutex, portMAX_DELAY) == pdTRUE) {
+                        if (g_tx_in_flight &&
+                            static_cast<uint32_t>(get_now_ms() - g_tx_start_ms) >
+                                kTxInFlightTimeoutMs) {
+                            g_tx_in_flight = false;
+                            (void)g_ctx.radio.start_rx();
+                        }
+                        if (!g_tx_in_flight &&
+                            g_ctx.radio.is_channel_clear(
+                                static_cast<int16_t>(CONFIG_V2V_LBT_CCA_THRESH_DBM))) {
+                            tx_ok = g_ctx.radio.transmit_frame(
+                                reinterpret_cast<const uint8_t*>(&tx_frame.pkt),
+                                sizeof(tx_frame.pkt),
+                                tx_frame.tx_power_dbm);
+                            if (tx_ok) {
+                                g_tx_in_flight = true;
+                                g_tx_start_ms = get_now_ms();
+                            }
+                        }
+                        xSemaphoreGive(g_radio_mutex);
+                    }
+
+                    if (tx_ok) {
+                        break;
+                    }
+                    if (attempt + 1U < 3U) {
+                        const uint32_t backoff_ms =
+                            1U + ((esp_random() ^ static_cast<uint32_t>(CONFIG_V2V_NODE_ID)) % 4U);
+                        vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(backoff_ms)));
+                    }
+                }
+
+                if (tx_ok && xSemaphoreTake(g_engine_mutex, portMAX_DELAY) == pdTRUE) {
+                    g_engine.commit_tx_sent(get_now_ms(), tx_frame.is_relay);
+                    xSemaphoreGive(g_engine_mutex);
+                }
+            }
+
+            // Post-TX alert refresh: actuate any alert verified during signing/LBT immediately.
+            refresh_alert_outputs(prev_alert_count, last_alert_ms, active_level);
         }
 
-        update_alert_pattern(active_level, now_ms);
-        vTaskDelay(pdMS_TO_TICKS(50));
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
     }
 }
 
@@ -309,11 +505,23 @@ void run_runtime_tasks() {
     std::printf("=== V2V ESP32-S3 Runtime Mode Start (node=0x%08" PRIX32 ") ===\n",
                 static_cast<uint32_t>(CONFIG_V2V_NODE_ID));
 
-    g_engine_mutex = xSemaphoreCreateMutexStatic(&g_mutex_buf);
-    if (!g_engine_mutex) {
-        std::printf("ERR: failed to create engine mutex\n");
+    g_engine_mutex = xSemaphoreCreateMutexStatic(&g_engine_mutex_buf);
+    g_radio_mutex = xSemaphoreCreateMutexStatic(&g_radio_mutex_buf);
+    g_crypto_mutex = xSemaphoreCreateMutexStatic(&g_crypto_mutex_buf);
+    g_verify_queue = xQueueCreateStatic(kVerifyQueueDepth,
+                                        sizeof(v2v::RxHotpathCandidate),
+                                        g_verify_queue_storage,
+                                        &g_verify_queue_buf);
+    if (!g_engine_mutex || !g_radio_mutex || !g_crypto_mutex || !g_verify_queue) {
+        std::printf("ERR: failed to create static sync primitives\n");
         return;
     }
+
+    g_tx_in_flight = false;
+    g_tx_start_ms = 0U;
+    g_verify_drop_count.store(0U, std::memory_order_relaxed);
+    g_rx_task_handle = nullptr;
+    g_tx_task_handle = nullptr;
 
     if (!init_alert_and_radio_gpio()) {
         std::printf("ERR: GPIO init failed\n");
@@ -347,7 +555,8 @@ void run_runtime_tasks() {
     (void)g_ctx.crypto.generate_ephemeral_keypair(static_cast<uint32_t>(CONFIG_V2V_NODE_ID));
 
     reset_sx1262();
-    (void)g_ctx.radio.init(spi, kDefaultFreqHz, kDefaultBitrateBps);
+    (void)g_ctx.radio.init(spi, kDefaultFreqHz,
+                           static_cast<uint32_t>(CONFIG_V2V_SX1262_BITRATE_BPS));
 
     esp32_hal_bind(&g_ctx, &g_ops);
     v2v::V2VConfig cfg{};
@@ -360,8 +569,17 @@ void run_runtime_tasks() {
 #endif
     g_engine.init(static_cast<uint32_t>(CONFIG_V2V_NODE_ID), cfg, g_ops);
 
+    // Create consumer, TX, and RX tasks BEFORE enabling DIO1 ISR and continuous RX.
+    g_tx_task_handle = xTaskCreateStaticPinnedToCore(
+        &tx_alert_task, "v2v_tx_alert", kTxAlertStackBytes, nullptr, 4,
+        g_tx_stack, &g_tx_tcb, 0);
+
+    (void)xTaskCreateStaticPinnedToCore(
+        &crypto_verify_task, "v2v_crypto", kCryptoVerifyStackBytes, nullptr, 5,
+        g_crypto_stack, &g_crypto_tcb, 1);
+
     g_rx_task_handle = xTaskCreateStaticPinnedToCore(
-        &radio_rx_task, "v2v_rx", kRadioRxStackBytes, nullptr, 6,
+        &radio_rx_task, "v2v_rx", kRadioRxStackBytes, nullptr, 7,
         g_rx_stack, &g_rx_tcb, 1);
 
     const esp_err_t isr_svc = gpio_install_isr_service(0);
@@ -370,17 +588,19 @@ void run_runtime_tasks() {
                                    &dio1_isr_handler, nullptr);
     }
 
-    (void)g_ctx.radio.start_rx();
+    if (xSemaphoreTake(g_radio_mutex, portMAX_DELAY) == pdTRUE) {
+        (void)g_ctx.radio.start_rx();
+        xSemaphoreGive(g_radio_mutex);
+    }
 
+    // Start sensor_task last so EKF begins populating host state after radio/tasks are live.
     (void)xTaskCreateStaticPinnedToCore(
         &sensor_task, "v2v_sensor", kSensorStackBytes, nullptr, 5,
         g_sensor_stack, &g_sensor_tcb, 0);
 
-    (void)xTaskCreateStaticPinnedToCore(
-        &tx_alert_task, "v2v_tx_alert", kTxAlertStackBytes, nullptr, 4,
-        g_tx_stack, &g_tx_tcb, 0);
-
-    std::printf("INFO: V2V runtime tasks started (sensor@Core0, rx@Core1, tx_alert@Core0)\n");
+    std::printf("INFO: V2V runtime tasks started (sensor@Core0, tx_alert@Core0, rx@Core1, "
+                "crypto@Core1, bitrate=%d bps, cca=%d dBm)\n",
+                CONFIG_V2V_SX1262_BITRATE_BPS, CONFIG_V2V_LBT_CCA_THRESH_DBM);
 }
 
 } // namespace v2v_esp32

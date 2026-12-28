@@ -85,13 +85,41 @@ bool test_mbedtls_ecdsa(v2v_esp32::CryptoAteccMbedtls& crypto) {
     pkt.lat_e7 = kBaseLatE7;
     pkt.lon_e7 = kBaseLonE7;
 
+    uint32_t heap_before_first = esp_get_free_heap_size();
     int64_t ts0 = esp_timer_get_time();
-    ok &= check(crypto.sign_packet(kHostId, &pkt), "ecdsa sign canonical slice");
+    bool first_sign_ok = crypto.sign_packet(kHostId, &pkt);
     int64_t t_sign = esp_timer_get_time() - ts0;
 
     int64_t tv0 = esp_timer_get_time();
-    ok &= check(crypto.verify_packet(&pkt), "ecdsa verify valid signature");
+    bool first_verify_ok = crypto.verify_packet(&pkt);
     int64_t t_verify = esp_timer_get_time() - tv0;
+    uint32_t heap_after_first = esp_get_free_heap_size();
+    int32_t first_heap_delta =
+        static_cast<int32_t>(heap_before_first) - static_cast<int32_t>(heap_after_first);
+
+    ok &= check(first_sign_ok, "ecdsa sign canonical slice");
+    ok &= check(first_verify_ok, "ecdsa verify valid signature");
+    ok &= check(first_heap_delta == 0, "pre-warmed first P-256 sign+verify zero heap delta");
+
+    // Repeated short-lock/lock-free MbedTls helpers must also retain 0 heap delta.
+    uint8_t priv_d[32]{};
+    uint8_t pub_65[65]{};
+    ok &= check(crypto.snapshot_local_privkey(priv_d), "snapshot_local_privkey");
+    ok &= check(crypto.lookup_peer_pubkey(kHostId, pub_65), "lookup_peer_pubkey(host)");
+    uint32_t heap_before_rep = esp_get_free_heap_size();
+    bool rep_ok = true;
+    for (int i = 0; i < 3; ++i) {
+        pkt.seq_num = static_cast<uint16_t>(10 + i);
+        rep_ok &= crypto.sign_packet_mbedtls_with_privkey(kHostId, priv_d, &pkt);
+        rep_ok &= crypto.verify_packet_mbedtls_with_pubkey(&pkt, pub_65);
+    }
+    uint32_t heap_after_rep = esp_get_free_heap_size();
+    int32_t rep_heap_delta =
+        static_cast<int32_t>(heap_before_rep) - static_cast<int32_t>(heap_after_rep);
+    ok &= check(rep_ok && rep_heap_delta == 0,
+                "repeated lock-free P-256 sign+verify zero heap delta");
+    pkt.seq_num = 1;
+    ok &= check(crypto.sign_packet(kHostId, &pkt), "re-sign seq=1 after repeated check");
 
     // Clearing TTL relay bit 5 must keep signature valid
     pkt.version_flags &= static_cast<uint8_t>(~v2v::kFlagTtlRelay);
@@ -118,7 +146,7 @@ bool test_mbedtls_ecdsa(v2v_esp32::CryptoAteccMbedtls& crypto) {
 
 bool test_engine_pipeline(v2v_esp32::Esp32HalContext& ctx, v2v::V2VHalOps& ops) {
     bool ok = true;
-    v2v_esp32::CryptoAteccMbedtls peer_crypto;
+    static v2v_esp32::CryptoAteccMbedtls peer_crypto;
     uint8_t peer_pub[65]{};
     ok &= check(peer_crypto.init(v2v_esp32::CryptoBackend::MbedTls), "peer_crypto.init");
     ok &= check(peer_crypto.generate_ephemeral_keypair(kPeerId, peer_pub), "peer_crypto.generate_ephemeral_keypair");
@@ -228,6 +256,92 @@ bool test_engine_pipeline(v2v_esp32::Esp32HalContext& ctx, v2v::V2VHalOps& ops) 
     v2v::RxAlertResult r_gh = engine.on_rx(ghost, sim_ms + 100U);
     ok &= check(!r_gh.triggered && r_gh.ecdsa_called && engine.stats(sim_ms + 100U).ecdsa_calls == calls_after_f1 + 1,
                 "teleporting ghost rejected at Step 9 plausibility");
+
+    // 6. 2-phase non-blocking RX API (evaluate_rx_hotpath -> external P-256 verify -> finalize_rx_verified)
+    const uint32_t rx_ms_2p = sim_ms + 150U;
+    v2v::V2VPacket threat_2p = threat;
+    threat_2p.seq_num = 5;
+    threat_2p.timestamp_ms = rx_ms_2p;
+    ok &= check(peer_crypto.sign_packet(kPeerId, &threat_2p), "peer sign 2-phase closing threat");
+
+    v2v::RxHotpathCandidate cand_ok = engine.evaluate_rx_hotpath(threat_2p, rx_ms_2p);
+    ok &= check(cand_ok.needs_verify && !cand_ok.is_relay_only,
+                "2-phase evaluate_rx_hotpath flags closing threat for verify");
+    uint8_t lookup_pub[65]{};
+    bool found_peer = ctx.crypto.lookup_peer_pubkey(cand_ok.pkt.pseudonym_id, lookup_pub);
+    bool sig_2p_ok = found_peer &&
+                     ctx.crypto.verify_packet_mbedtls_with_pubkey(&cand_ok.pkt, lookup_pub);
+    v2v::RxAlertResult r_2p = engine.finalize_rx_verified(cand_ok, sig_2p_ok, rx_ms_2p);
+    ok &= check(sig_2p_ok && r_2p.triggered && r_2p.ecdsa_called,
+                "2-phase finalize_rx_verified triggers real P-256 alert");
+
+    // Forged 2-phase packet rejected and cached in negative cache
+    v2v::V2VPacket forged_2p = threat_2p;
+    forged_2p.seq_num = 6;
+    forged_2p.timestamp_ms = rx_ms_2p + 50U;
+    forged_2p.signature[0] ^= 0x55;
+    v2v::RxHotpathCandidate cand_bad = engine.evaluate_rx_hotpath(forged_2p, rx_ms_2p + 50U);
+    bool sig_2p_bad = ctx.crypto.verify_packet(&cand_bad.pkt);
+    v2v::RxAlertResult r_2p_bad = engine.finalize_rx_verified(cand_bad, sig_2p_bad, rx_ms_2p + 50U);
+    ok &= check(cand_bad.needs_verify && !sig_2p_bad && !r_2p_bad.triggered && r_2p_bad.ecdsa_called,
+                "2-phase forged signature rejected");
+    v2v::RxHotpathCandidate cand_cached = engine.evaluate_rx_hotpath(forged_2p, rx_ms_2p + 70U);
+    ok &= check(!cand_cached.needs_verify,
+                "2-phase forged duplicate blocked by negative cache");
+
+    // 7. 2-phase non-blocking TX API (prepare_tx_frame -> lock-free sign -> commit_tx_sent)
+    const uint32_t tx_ms_2p = sim_ms + 400U;
+    v2v::TxPreparedFrame tx_frame{};
+    ok &= check(engine.prepare_tx_frame(tx_ms_2p, &tx_frame) &&
+                    tx_frame.needs_sign && !tx_frame.is_relay,
+                "2-phase prepare_tx_frame produces unsigned beacon");
+    uint8_t host_priv[32]{};
+    uint8_t host_pub[65]{};
+    ok &= check(ctx.crypto.snapshot_local_privkey(host_priv) &&
+                    ctx.crypto.get_local_pubkey(host_pub),
+                "snapshot host privkey + get_local_pubkey");
+    ok &= check(ctx.crypto.sign_packet_mbedtls_with_privkey(
+                    tx_frame.pkt.pseudonym_id, host_priv, &tx_frame.pkt),
+                "2-phase lock-free P-256 TX sign");
+    ok &= check(sizeof(tx_frame.pkt) == 108U &&
+                    ctx.crypto.verify_packet_mbedtls_with_pubkey(&tx_frame.pkt, host_pub),
+                "2-phase signed 108B TX frame verifies against host pubkey");
+    engine.commit_tx_sent(tx_ms_2p, tx_frame.is_relay);
+
+    // 8. 64-peer neighbor table & 64-peer CryptoAteccMbedtls capacity smoke check
+    const uint32_t dense_ms = tx_ms_2p + 100U;
+    ok &= check(peer_crypto.init(v2v_esp32::CryptoBackend::MbedTls), "peer_crypto re-init for 64-peer test");
+    bool crypto_64_ok = true;
+    uint8_t synth_pub[65]{};
+    synth_pub[0] = 0x04;
+    for (uint32_t i = 0; i < 64U; ++i) {
+        synth_pub[1] = static_cast<uint8_t>(i + 1U);
+        synth_pub[64] = static_cast<uint8_t>(0xA0U + i);
+        crypto_64_ok &= peer_crypto.register_peer_pubkey(0x70000000U + i, synth_pub);
+    }
+    synth_pub[1] = 0xFF;
+    const bool crypto_65_rejected = !peer_crypto.register_peer_pubkey(0x70000040U, synth_pub);
+    ok &= check(crypto_64_ok && crypto_65_rejected,
+                "CryptoAteccMbedtls 64-peer capacity + 65th rejected");
+
+    for (uint32_t i = 0; i < 64U; ++i) {
+        v2v::V2VPacket p = non_threat;
+        p.pseudonym_id = 0x70000000U + i;
+        p.seq_num = 1;
+        p.timestamp_ms = dense_ms;
+        p.lon_e7 = offset_lon_e7(host.lat0_e7, host_lon_e7, 2.0 + 0.5 * static_cast<double>(i));
+        (void)engine.on_rx(p, dense_ms);
+    }
+    int active_neighbors = 0;
+    const v2v::NeighborEntry* entries = engine.neighbors().entries();
+    for (int i = 0; i < v2v::NeighborTable::kMaxEntries; ++i) {
+        if (entries[i].occupied &&
+            static_cast<int32_t>(dense_ms - entries[i].last_seen_ms) <= v2v::NeighborTable::kTtlMs) {
+            ++active_neighbors;
+        }
+    }
+    ok &= check(active_neighbors == v2v::NeighborTable::kMaxEntries,
+                "NeighborTable tracks 64 active peers");
 
     return ok;
 }
