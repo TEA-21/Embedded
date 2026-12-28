@@ -274,3 +274,63 @@ def make_s8(seed: int) -> ScenarioSpec:
         attacks=attacks,
         verify_peer_id=802,
     )
+
+
+def make_s9_50car(seed: int) -> ScenarioSpec:
+    _ = seed
+    lanes = (-36.0, -26.0, -16.0, 16.0, 26.0, 36.0)
+
+    def state_fn(idx: int, t: float) -> KinematicState:
+        if idx == 0:
+            return KinematicState(x=-90.0 + 15.0 * t, y=0.0, z=0.0, vx=15.0, vy=0.0, vz=0.0)
+        if idx == 1:
+            return KinematicState(x=90.0 - 15.0 * t, y=0.0, z=0.0, vx=-15.0, vy=0.0, vz=0.0)
+        lane = (idx - 2) // 8
+        slot = (idx - 2) % 8
+        return KinematicState(
+            x=-140.0 + slot * 40.0 + 15.0 * t,
+            y=lanes[lane],
+            z=0.0,
+            vx=15.0,
+            vy=0.0,
+            vz=0.0,
+        )
+
+    return ScenarioSpec(
+        name="S9_50car",
+        duration_s=10.0,
+        is_collision=True,
+        t_impact_s=6.0,
+        num_nodes=50,
+        pseudonym_ids=[900 + i for i in range(50)],
+        state_fn=state_fn,
+        stagger_gnss_max_ms=1500.0,
+    )
+
+
+def make_s10_100car(seed: int) -> ScenarioSpec:
+    _ = seed
+
+    def state_fn(idx: int, t: float) -> KinematicState:
+        row = idx // 10
+        col = idx % 10
+        return KinematicState(
+            x=10.0 + col * 20.0 + 1.0 * t,
+            y=10.0 + row * 12.0,
+            z=0.0,
+            vx=1.0,
+            vy=0.0,
+            vz=0.0,
+        )
+
+    return ScenarioSpec(
+        name="S10_100car",
+        duration_s=5.0,
+        is_collision=False,
+        t_impact_s=None,
+        num_nodes=100,
+        pseudonym_ids=[1000 + i for i in range(100)],
+        state_fn=state_fn,
+        obstacles=[CornerObstacle(x_max=-12.0, y_max=-12.0, diffraction_loss_db=22.0)],
+        stagger_gnss_max_ms=2000.0,
+    )

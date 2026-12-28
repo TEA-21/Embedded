@@ -29,7 +29,7 @@ struct NeighborEntry {
 
 class NeighborTable {
 public:
-    static constexpr int kMaxEntries = 32;
+    static constexpr int kMaxEntries = 64;
     static constexpr int32_t kTtlMs = 1500;
 
     void reset();
@@ -48,7 +48,7 @@ private:
 
 class ExactFrameRing {
 public:
-    static constexpr int kCapacity = 128;
+    static constexpr int kCapacity = 256;
     static constexpr int32_t kDupWindowMs = 500;
 
     void reset();

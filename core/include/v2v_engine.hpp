@@ -14,6 +14,13 @@
 
 namespace v2v {
 
+struct TxPreparedFrame {
+    V2VPacket pkt{};
+    int8_t tx_power_dbm = 22;
+    bool is_relay = false;
+    bool needs_sign = false;
+};
+
 struct EngineStats {
     uint64_t last_steps1_7_ns = 0;
     uint64_t max_steps1_7_ns = 0;
@@ -32,7 +39,11 @@ public:
 
     void step_sensors(const VectorSample& sample);
     void step_uwb(const ScalarUwbSample& sample);
+    bool prepare_tx_frame(uint32_t now_ms, TxPreparedFrame* out);
+    void commit_tx_sent(uint32_t now_ms, bool is_relay);
     int32_t poll_tx(uint32_t now_ms, bool* out_is_relay = nullptr, int max_frames = 4);
+    RxHotpathCandidate evaluate_rx_hotpath(const V2VPacket& pkt, uint32_t now_ms);
+    RxAlertResult finalize_rx_verified(const RxHotpathCandidate& cand, bool sig_ok, uint32_t now_ms);
     RxAlertResult on_rx(const V2VPacket& pkt, uint32_t now_ms);
 
     bool has_verified_peer(uint32_t peer_id, uint32_t now_ms);
@@ -65,7 +76,7 @@ private:
     uint64_t ecdsa_calls_ = 0;
     uint64_t alerts_count_ = 0;
 
-    V2VPacket build_tx_packet(uint32_t now_ms);
+    V2VPacket build_unsigned_tx_packet(uint32_t now_ms);
 };
 
 static_assert(sizeof(V2VEngine) < 65536, "V2VEngine must fit well under 64 KB static RAM");

@@ -2,9 +2,10 @@ import math
 from dataclasses import dataclass
 
 
-PACKET_AIRTIME_MS = 5.5
+PACKET_AIRTIME_MS = 3.7
 RX_SENSITIVITY_DBM = -105.0
 SIR_CAPTURE_DB = 6.0
+LBT_CCA_THRESH_DBM = -85.0
 
 
 @dataclass(frozen=True)
@@ -57,21 +58,45 @@ class PendingTransmission:
     rx_power_dbm: float
     raw_bytes: bytes
     is_attack: bool = False
+    gen_ms: float | None = None
 
 
-def resolve_rx_collisions(transmissions: list[PendingTransmission]) -> list[PendingTransmission]:
+def is_channel_busy_at(
+    tx_idx: int,
+    now_ms: float,
+    pending_rf: list[PendingTransmission],
+    cca_thresh_dbm: float = LBT_CCA_THRESH_DBM,
+) -> bool:
+    """Returns True if any in-flight frame arrives at tx_idx above CCA threshold at now_ms."""
+    for tr in pending_rf:
+        if tr.rx_idx == tx_idx and tr.rx_power_dbm >= cca_thresh_dbm and tr.tx_start_ms <= now_ms < tr.rx_end_ms:
+            return True
+    return False
+
+
+def resolve_rx_collisions(
+    transmissions: list[PendingTransmission],
+    interferers: list[PendingTransmission] | None = None,
+) -> list[PendingTransmission]:
     """Drops frames below sensitivity or colliding with SIR < 6 dB at the same receiver."""
+    src_interferers = transmissions if interferers is None else interferers
     by_rx: dict[int, list[PendingTransmission]] = {}
     for tr in transmissions:
         if tr.rx_power_dbm >= RX_SENSITIVITY_DBM:
             by_rx.setdefault(tr.rx_idx, []).append(tr)
 
+    interferers_by_rx: dict[int, list[PendingTransmission]] = {}
+    for tr in src_interferers:
+        if tr.rx_power_dbm >= RX_SENSITIVITY_DBM:
+            interferers_by_rx.setdefault(tr.rx_idx, []).append(tr)
+
     survivors: list[PendingTransmission] = []
-    for _, frames in by_rx.items():
-        for i, f in enumerate(frames):
+    for rx_idx, frames in by_rx.items():
+        rx_interferers = interferers_by_rx.get(rx_idx, [])
+        for f in frames:
             max_interferer = -999.0
-            for j, other in enumerate(frames):
-                if i == j:
+            for other in rx_interferers:
+                if other is f:
                     continue
                 if f.tx_start_ms < other.rx_end_ms and other.tx_start_ms < f.rx_end_ms:
                     if other.rx_power_dbm > max_interferer:

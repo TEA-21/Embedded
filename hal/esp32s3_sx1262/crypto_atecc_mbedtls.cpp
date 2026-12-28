@@ -37,9 +37,24 @@ int esp_rng_cb(void* /*ctx*/, unsigned char* output, size_t len) {
 } // namespace
 #endif
 
-bool CryptoAteccMbedtls::init(CryptoBackend backend, i2c_master_dev_handle_t atecc_dev) {
-    backend_ = backend;
-    atecc_dev_ = atecc_dev;
+CryptoAteccMbedtls::~CryptoAteccMbedtls() {
+    free_ecp_groups();
+}
+
+void CryptoAteccMbedtls::free_ecp_groups() {
+#if defined(ESP_PLATFORM)
+    if (groups_loaded_) {
+        mbedtls_ecp_group_free(&sign_grp_);
+        mbedtls_ecp_group_free(&verify_grp_);
+        groups_loaded_ = false;
+    }
+#endif
+}
+
+void CryptoAteccMbedtls::reset() {
+    free_ecp_groups();
+    backend_ = CryptoBackend::MbedTls;
+    atecc_dev_ = nullptr;
     has_local_key_ = false;
     local_pseudonym_id_ = 0;
     std::memset(local_priv_d_, 0, sizeof(local_priv_d_));
@@ -47,9 +62,39 @@ bool CryptoAteccMbedtls::init(CryptoBackend backend, i2c_master_dev_handle_t ate
     for (auto& entry : peer_keys_) {
         entry = PeerKeyEntry{};
     }
+}
+
+bool CryptoAteccMbedtls::init(CryptoBackend backend, i2c_master_dev_handle_t atecc_dev) {
+    reset();
+    backend_ = backend;
+    atecc_dev_ = atecc_dev;
     if (backend_ == CryptoBackend::Atecc608c && !atecc_dev_) {
         return false;
     }
+#if defined(ESP_PLATFORM)
+    mbedtls_ecp_group_init(&sign_grp_);
+    mbedtls_ecp_group_init(&verify_grp_);
+    groups_loaded_ = true;
+
+    bool ok = (mbedtls_ecp_group_load(&sign_grp_, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
+               mbedtls_ecp_group_load(&verify_grp_, MBEDTLS_ECP_DP_SECP256R1) == 0);
+    if (ok) {
+        mbedtls_mpi k;
+        mbedtls_ecp_point tmp_Q;
+        mbedtls_mpi_init(&k);
+        mbedtls_ecp_point_init(&tmp_Q);
+        // Pre-warm comb tables (grp.T) once during startup so hot-path sign/verify allocate 0 B.
+        ok = (mbedtls_mpi_lset(&k, 2) == 0 &&
+              mbedtls_ecp_mul(&sign_grp_, &tmp_Q, &k, &sign_grp_.G, &esp_rng_cb, nullptr) == 0 &&
+              mbedtls_ecp_mul(&verify_grp_, &tmp_Q, &k, &verify_grp_.G, &esp_rng_cb, nullptr) == 0);
+        mbedtls_ecp_point_free(&tmp_Q);
+        mbedtls_mpi_free(&k);
+    }
+    if (!ok) {
+        free_ecp_groups();
+        return false;
+    }
+#endif
     return true;
 }
 
@@ -167,6 +212,26 @@ bool CryptoAteccMbedtls::get_local_cert_hash(uint8_t out_hash[6]) const {
     return true;
 }
 
+bool CryptoAteccMbedtls::snapshot_local_privkey(uint8_t out_priv_d[32]) const {
+    if (!has_local_key_ || !out_priv_d) {
+        return false;
+    }
+    std::memcpy(out_priv_d, local_priv_d_, sizeof(local_priv_d_));
+    return true;
+}
+
+bool CryptoAteccMbedtls::lookup_peer_pubkey(uint32_t pseudonym_id, uint8_t out_pubkey_65[65]) const {
+    if (!out_pubkey_65) {
+        return false;
+    }
+    const PeerKeyEntry* entry = find_peer_key(pseudonym_id);
+    if (!entry) {
+        return false;
+    }
+    std::memcpy(out_pubkey_65, entry->pubkey_65, sizeof(entry->pubkey_65));
+    return true;
+}
+
 bool CryptoAteccMbedtls::rotate_local_keypair(uint32_t old_pseudonym_id, uint32_t new_pseudonym_id,
                                               uint8_t out_pubkey_65[65]) {
     unregister_peer_pubkey(old_pseudonym_id);
@@ -191,19 +256,19 @@ bool CryptoAteccMbedtls::generate_ephemeral_keypair(uint32_t pseudonym_id, uint8
         return ok;
     }
 #if defined(ESP_PLATFORM)
-    mbedtls_ecp_group grp;
+    if (!groups_loaded_) {
+        return false;
+    }
     mbedtls_mpi d;
     mbedtls_ecp_point Q;
-    mbedtls_ecp_group_init(&grp);
     mbedtls_mpi_init(&d);
     mbedtls_ecp_point_init(&Q);
 
     bool ok = false;
     size_t olen = 0;
-    if (mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
-        mbedtls_ecp_gen_keypair(&grp, &d, &Q, &esp_rng_cb, nullptr) == 0 &&
+    if (mbedtls_ecp_gen_keypair(&sign_grp_, &d, &Q, &esp_rng_cb, nullptr) == 0 &&
         mbedtls_mpi_write_binary(&d, local_priv_d_, sizeof(local_priv_d_)) == 0 &&
-        mbedtls_ecp_point_write_binary(&grp, &Q, MBEDTLS_ECP_PF_UNCOMPRESSED,
+        mbedtls_ecp_point_write_binary(&sign_grp_, &Q, MBEDTLS_ECP_PF_UNCOMPRESSED,
                                        &olen, local_pubkey_65_, sizeof(local_pubkey_65_)) == 0 &&
         olen == sizeof(local_pubkey_65_)) {
         has_local_key_ = true;
@@ -216,7 +281,6 @@ bool CryptoAteccMbedtls::generate_ephemeral_keypair(uint32_t pseudonym_id, uint8
 
     mbedtls_ecp_point_free(&Q);
     mbedtls_mpi_free(&d);
-    mbedtls_ecp_group_free(&grp);
     return ok;
 #else
     local_pseudonym_id_ = pseudonym_id;
@@ -238,40 +302,31 @@ bool CryptoAteccMbedtls::hash_canonical_slice(const v2v::V2VPacket& pkt, uint8_t
     return mbedtls_sha256(slice, sizeof(slice), digest, 0) == 0;
 }
 
-bool CryptoAteccMbedtls::sign_packet(uint32_t pseudonym_id, v2v::V2VPacket* pkt) {
-    if (!pkt) {
+bool CryptoAteccMbedtls::sign_packet_mbedtls_with_privkey(uint32_t pseudonym_id,
+                                                          const uint8_t priv_d[32],
+                                                          v2v::V2VPacket* pkt) {
+    if (!pkt || !priv_d) {
         return false;
     }
     uint8_t digest[32]{};
     if (!hash_canonical_slice(*pkt, digest)) {
         return false;
     }
-    if (backend_ == CryptoBackend::Atecc608c && atecc_dev_) {
-        uint8_t nonce_status = 0xFF;
-        if (atecc_transact(0x16, 0x03, 0x0000, digest, sizeof(digest), &nonce_status, 1) &&
-            nonce_status == 0x00 &&
-            atecc_transact(0x41, 0x80, 0x0000, nullptr, 0, pkt->signature, 64)) {
-            return true;
-        }
-        // Fallback to mbedTLS / host mock if hardware I2C returns error.
-    }
 #if defined(ESP_PLATFORM)
-    if (!has_local_key_ && !generate_ephemeral_keypair(pseudonym_id)) {
+    (void)pseudonym_id;
+    if (!groups_loaded_) {
         return false;
     }
-    mbedtls_ecp_group grp;
     mbedtls_mpi d;
     mbedtls_mpi r;
     mbedtls_mpi s;
-    mbedtls_ecp_group_init(&grp);
     mbedtls_mpi_init(&d);
     mbedtls_mpi_init(&r);
     mbedtls_mpi_init(&s);
 
     bool ok = false;
-    if (mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
-        mbedtls_mpi_read_binary(&d, local_priv_d_, sizeof(local_priv_d_)) == 0 &&
-        mbedtls_ecdsa_sign(&grp, &r, &s, &d, digest, sizeof(digest), &esp_rng_cb, nullptr) == 0 &&
+    if (mbedtls_mpi_read_binary(&d, priv_d, 32) == 0 &&
+        mbedtls_ecdsa_sign(&sign_grp_, &r, &s, &d, digest, sizeof(digest), &esp_rng_cb, nullptr) == 0 &&
         mbedtls_mpi_write_binary(&r, pkt->signature, 32) == 0 &&
         mbedtls_mpi_write_binary(&s, pkt->signature + 32, 32) == 0) {
         ok = true;
@@ -280,14 +335,72 @@ bool CryptoAteccMbedtls::sign_packet(uint32_t pseudonym_id, v2v::V2VPacket* pkt)
     mbedtls_mpi_free(&s);
     mbedtls_mpi_free(&r);
     mbedtls_mpi_free(&d);
-    mbedtls_ecp_group_free(&grp);
     return ok;
 #else
+    (void)priv_d;
+    return mock_ecdsa_p256_sign(pseudonym_id, digest, pkt->signature) == 0;
+#endif
+}
+
+bool CryptoAteccMbedtls::verify_packet_mbedtls_with_pubkey(const v2v::V2VPacket* pkt,
+                                                           const uint8_t pubkey_65[65]) {
+    if (!pkt || !pubkey_65) {
+        return false;
+    }
+    uint8_t digest[32]{};
+    if (!hash_canonical_slice(*pkt, digest)) {
+        return false;
+    }
+#if defined(ESP_PLATFORM)
+    if (!groups_loaded_) {
+        return false;
+    }
+    mbedtls_ecp_point Q;
+    mbedtls_mpi r;
+    mbedtls_mpi s;
+    mbedtls_ecp_point_init(&Q);
+    mbedtls_mpi_init(&r);
+    mbedtls_mpi_init(&s);
+
+    bool ok = false;
+    if (mbedtls_ecp_point_read_binary(&verify_grp_, &Q, pubkey_65, 65) == 0 &&
+        mbedtls_mpi_read_binary(&r, pkt->signature, 32) == 0 &&
+        mbedtls_mpi_read_binary(&s, pkt->signature + 32, 32) == 0 &&
+        mbedtls_ecdsa_verify(&verify_grp_, digest, sizeof(digest), &Q, &r, &s) == 0) {
+        ok = true;
+    }
+
+    mbedtls_mpi_free(&s);
+    mbedtls_mpi_free(&r);
+    mbedtls_ecp_point_free(&Q);
+    return ok;
+#else
+    (void)pubkey_65;
+    return mock_ecdsa_p256_verify(pkt->pseudonym_id, digest, pkt->signature) == 0;
+#endif
+}
+
+bool CryptoAteccMbedtls::sign_packet(uint32_t pseudonym_id, v2v::V2VPacket* pkt) {
+    if (!pkt) {
+        return false;
+    }
+    if (backend_ == CryptoBackend::Atecc608c && atecc_dev_) {
+        uint8_t digest[32]{};
+        if (!hash_canonical_slice(*pkt, digest)) {
+            return false;
+        }
+        uint8_t nonce_status = 0xFF;
+        if (atecc_transact(0x16, 0x03, 0x0000, digest, sizeof(digest), &nonce_status, 1) &&
+            nonce_status == 0x00 &&
+            atecc_transact(0x41, 0x80, 0x0000, nullptr, 0, pkt->signature, 64)) {
+            return true;
+        }
+        // Fallback to mbedTLS / host mock if hardware I2C returns error.
+    }
     if (!has_local_key_ && !generate_ephemeral_keypair(pseudonym_id)) {
         return false;
     }
-    return mock_ecdsa_p256_sign(pseudonym_id, digest, pkt->signature) == 0;
-#endif
+    return sign_packet_mbedtls_with_privkey(pseudonym_id, local_priv_d_, pkt);
 }
 
 bool CryptoAteccMbedtls::verify_packet(const v2v::V2VPacket* pkt) {
@@ -298,11 +411,11 @@ bool CryptoAteccMbedtls::verify_packet(const v2v::V2VPacket* pkt) {
     if (!entry) {
         return false;
     }
-    uint8_t digest[32]{};
-    if (!hash_canonical_slice(*pkt, digest)) {
-        return false;
-    }
     if (backend_ == CryptoBackend::Atecc608c && atecc_dev_) {
+        uint8_t digest[32]{};
+        if (!hash_canonical_slice(*pkt, digest)) {
+            return false;
+        }
         uint8_t nonce_status = 0xFF;
         if (!atecc_transact(0x16, 0x03, 0x0000, digest, sizeof(digest), &nonce_status, 1) ||
             nonce_status != 0x00) {
@@ -317,33 +430,7 @@ bool CryptoAteccMbedtls::verify_packet(const v2v::V2VPacket* pkt) {
         }
         return false;
     }
-#if defined(ESP_PLATFORM)
-    mbedtls_ecp_group grp;
-    mbedtls_ecp_point Q;
-    mbedtls_mpi r;
-    mbedtls_mpi s;
-    mbedtls_ecp_group_init(&grp);
-    mbedtls_ecp_point_init(&Q);
-    mbedtls_mpi_init(&r);
-    mbedtls_mpi_init(&s);
-
-    bool ok = false;
-    if (mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) == 0 &&
-        mbedtls_ecp_point_read_binary(&grp, &Q, entry->pubkey_65, sizeof(entry->pubkey_65)) == 0 &&
-        mbedtls_mpi_read_binary(&r, pkt->signature, 32) == 0 &&
-        mbedtls_mpi_read_binary(&s, pkt->signature + 32, 32) == 0 &&
-        mbedtls_ecdsa_verify(&grp, digest, sizeof(digest), &Q, &r, &s) == 0) {
-        ok = true;
-    }
-
-    mbedtls_mpi_free(&s);
-    mbedtls_mpi_free(&r);
-    mbedtls_ecp_point_free(&Q);
-    mbedtls_ecp_group_free(&grp);
-    return ok;
-#else
-    return mock_ecdsa_p256_verify(pkt->pseudonym_id, digest, pkt->signature) == 0;
-#endif
+    return verify_packet_mbedtls_with_pubkey(pkt, entry->pubkey_65);
 }
 
 } // namespace v2v_esp32

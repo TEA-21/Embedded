@@ -20,6 +20,8 @@ from sim.scenarios import (
     make_s6,
     make_s7,
     make_s8,
+    make_s9_50car,
+    make_s10_100car,
 )
 from sim.world import run_simulation
 
@@ -166,6 +168,67 @@ def main() -> int:
         "rejection_rate": sec_rejection,
     }
 
+    # S9_50car (high-density collision threat + 48-car platoon)
+    s9_n = min(n_seeds, 10)
+    s9_hits = 0
+    s9_lats: list[float] = []
+    s9_peak_cbr = 0.0
+    s9_min_tx_power_dbm = 22
+    s9_max_n_active = 0
+    for s in range(s9_n):
+        spec = make_s9_50car(s)
+        res = run_simulation(spec, seed=6000 + s)
+        total_heap_allocs += res.total_heap_allocs
+        max_hot_us = max(max_hot_us, res.max_steps1_7_us)
+        p99_hot_samples.extend(res.steps1_7_samples_us)
+        s9_peak_cbr = max(s9_peak_cbr, res.peak_cbr)
+        s9_min_tx_power_dbm = min(s9_min_tx_power_dbm, res.min_tx_power_dbm)
+        s9_max_n_active = max(s9_max_n_active, res.max_n_active)
+        deadline_ms = (spec.t_impact_s - 2.5) * 1000.0
+        threat_alerts = [
+            a for a in res.alerts
+            if not a.is_attack and a.rx_idx in (0, 1) and a.peer_id in (900, 901)
+        ]
+        if any(a.delivered_ms <= deadline_ms for a in threat_alerts):
+            s9_hits += 1
+        for a in threat_alerts:
+            s9_lats.append(a.e2e_latency_ms)
+    s9_tpr = s9_hits / max(1, s9_n)
+    s9_max_lat_ms = max(s9_lats) if s9_lats else 0.0
+    scenario_details["S9_50car"] = {
+        "tpr": s9_tpr,
+        "hits": s9_hits,
+        "runs": s9_n,
+        "mean_latency_ms": (sum(s9_lats) / len(s9_lats)) if s9_lats else 0.0,
+        "max_latency_ms": s9_max_lat_ms,
+        "peak_cbr": s9_peak_cbr,
+        "min_tx_power_dbm": s9_min_tx_power_dbm,
+        "max_n_active": s9_max_n_active,
+    }
+
+    # S10_100car (100-vehicle gridlock stress)
+    s10_n = min(n_seeds, 5)
+    s10_rx = 0
+    s10_peak_cbr = 0.0
+    s10_min_tx_power_dbm = 22
+    s10_max_n_active = 0
+    for s in range(s10_n):
+        res = run_simulation(make_s10_100car(s), seed=7000 + s)
+        total_heap_allocs += res.total_heap_allocs
+        max_hot_us = max(max_hot_us, res.max_steps1_7_us)
+        p99_hot_samples.extend(res.steps1_7_samples_us)
+        s10_rx += res.total_rx_packets
+        s10_peak_cbr = max(s10_peak_cbr, res.peak_cbr)
+        s10_min_tx_power_dbm = min(s10_min_tx_power_dbm, res.min_tx_power_dbm)
+        s10_max_n_active = max(s10_max_n_active, res.max_n_active)
+    scenario_details["S10_100car"] = {
+        "runs": s10_n,
+        "rx_packets": s10_rx,
+        "peak_cbr": s10_peak_cbr,
+        "min_tx_power_dbm": s10_min_tx_power_dbm,
+        "max_n_active": s10_max_n_active,
+    }
+
     static_ram = check_static_ram_bytes()
     tpr = col_hits / max(1, col_total)
     fpr = safe_false_runs / max(1, safe_total)
@@ -194,6 +257,14 @@ def main() -> int:
         and sec_rejection >= 1.0
         and total_heap_allocs == 0
         and 0 <= static_ram < 65536
+        and s9_tpr >= 0.99
+        and len(s9_lats) > 0
+        and s9_max_lat_ms < 100.0
+        and s9_peak_cbr < 0.30
+        and s9_min_tx_power_dbm <= 4
+        and s10_peak_cbr < 0.30
+        and s10_min_tx_power_dbm <= 0
+        and s10_max_n_active >= 50
     )
 
     out = {"seeds": n_seeds, "all_passed": passed, "kpis": kpis, "scenarios": scenario_details}

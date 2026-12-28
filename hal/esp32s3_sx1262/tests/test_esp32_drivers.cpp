@@ -12,10 +12,14 @@ namespace {
 struct MockSpiLog {
     uint8_t opcodes[32]{};
     int count = 0;
+    uint8_t last_mod_params[9]{};
     uint8_t last_tx_frame[108]{};
     uint8_t rx_frame[108]{};
     uint16_t irq_status = v2v_esp32::kIrqRxDone;
     int8_t last_tx_power = 0;
+    uint8_t rssi_seq[8]{};
+    int rssi_seq_len = 0;
+    int rssi_seq_idx = 0;
 };
 
 int mock_spi_xfer(void* ctx, const uint8_t* tx, uint8_t* rx, size_t len) {
@@ -24,8 +28,18 @@ int mock_spi_xfer(void* ctx, const uint8_t* tx, uint8_t* rx, size_t len) {
     if (log->count < 32) {
         log->opcodes[log->count++] = tx[0];
     }
-    if (tx[0] == v2v_esp32::kCmdSetTxParams && len >= 2) {
+    if (tx[0] == v2v_esp32::kCmdSetModulationParams && len >= 9) {
+        std::memcpy(log->last_mod_params, tx, 9);
+    } else if (tx[0] == v2v_esp32::kCmdSetTxParams && len >= 2) {
         log->last_tx_power = static_cast<int8_t>(tx[1]);
+    } else if (tx[0] == v2v_esp32::kCmdGetRssiInst && rx && len >= 3) {
+        uint8_t raw = 190; // default -95 dBm
+        if (log->rssi_seq_len > 0) {
+            int idx = (log->rssi_seq_idx < log->rssi_seq_len) ? log->rssi_seq_idx : (log->rssi_seq_len - 1);
+            raw = log->rssi_seq[idx];
+            ++log->rssi_seq_idx;
+        }
+        rx[2] = raw;
     } else if (tx[0] == v2v_esp32::kCmdWriteBuffer && len >= 110) {
         std::memcpy(log->last_tx_frame, tx + 2, 108);
     } else if (tx[0] == v2v_esp32::kCmdReadBuffer && rx && len >= 111) {
@@ -324,23 +338,128 @@ void test_atecc608c_framing_and_rotation() {
     assert(sw.sign_packet(new_pkt.pseudonym_id, &new_pkt));
     assert(sw.verify_packet(&new_pkt));
 
-    // Verify 32-slot peer registry capacity
+    // Verify 64-slot peer registry capacity
     uint8_t dummy_pub[65]{};
     dummy_pub[0] = 0x04;
-    for (uint32_t i = 0; i < 31; ++i) {
+    for (uint32_t i = 0; i < 63; ++i) {
         dummy_pub[1] = static_cast<uint8_t>(i);
         assert(sw.register_peer_pubkey(0x50000000U + i, dummy_pub));
     }
-    assert(!sw.register_peer_pubkey(0x60000000U, dummy_pub)); // 33rd rejected
+    assert(!sw.register_peer_pubkey(0x60000000U, dummy_pub)); // 65th rejected
+}
+
+void test_sx1262_300kbps_and_lbt() {
+    MockSpiLog log{};
+    spi_device_handle_t_impl dev{&log, &mock_spi_xfer};
+    v2v_esp32::Sx1262Driver drv;
+    assert(drv.init(&dev, 866000000U, v2v_esp32::kDefaultBitrateBps));
+    assert(v2v_esp32::kDefaultBitrateBps == 300000U);
+    assert(log.count == 9);
+    // br = (32 * 32e6) / 300000 = 3413 = 0x000D55
+    assert(log.last_mod_params[1] == 0x00 && log.last_mod_params[2] == 0x0D && log.last_mod_params[3] == 0x55);
+    assert(log.last_mod_params[4] == 0x09 && log.last_mod_params[5] == 0x09);
+    // fdev = 75000 * 2^25 / 32e6 = 78643 = 0x013333
+    const uint32_t fdev_pll = (static_cast<uint32_t>(log.last_mod_params[6]) << 16) |
+                              (static_cast<uint32_t>(log.last_mod_params[7]) << 8) |
+                              static_cast<uint32_t>(log.last_mod_params[8]);
+    assert(fdev_pll == static_cast<uint32_t>((75000ULL * (1ULL << 25)) / 32000000ULL));
+
+    // RSSI conversion check: 180 -> -90 dBm, 140 -> -70 dBm
+    log.rssi_seq[0] = 180;
+    log.rssi_seq[1] = 140;
+    log.rssi_seq_len = 2;
+    log.rssi_seq_idx = 0;
+    int16_t rssi = 0;
+    assert(drv.read_rssi_inst_dbm(&rssi) && rssi == -90);
+    assert(drv.read_rssi_inst_dbm(&rssi) && rssi == -70);
+
+    // Immediate clear -> 0 backoffs, TX succeeds
+    struct BackoffCounter { int calls = 0; } bc;
+    auto backoff_cb = [](void* ctx, uint32_t) { ++static_cast<BackoffCounter*>(ctx)->calls; };
+    uint8_t frame[108]{};
+    frame[0] = 0x01;
+    log.rssi_seq[0] = 190; // -95 dBm < -85 dBm
+    log.rssi_seq_len = 1;
+    log.rssi_seq_idx = 0;
+    log.count = 0;
+    bc.calls = 0;
+    assert(drv.transmit_frame_lbt(frame, 108, 10, -85, 3, backoff_cb, &bc));
+    assert(bc.calls == 0);
+
+    // Busy, busy, clear -> 2 backoffs, TX succeeds on 3rd attempt
+    log.rssi_seq[0] = 140; // -70 dBm (busy)
+    log.rssi_seq[1] = 150; // -75 dBm (busy)
+    log.rssi_seq[2] = 190; // -95 dBm (clear)
+    log.rssi_seq_len = 3;
+    log.rssi_seq_idx = 0;
+    log.count = 0;
+    bc.calls = 0;
+    assert(drv.transmit_frame_lbt(frame, 108, 10, -85, 3, backoff_cb, &bc));
+    assert(bc.calls == 2);
+
+    // All busy -> 2 backoffs, returns false without kCmdSetTx
+    log.rssi_seq[0] = 140;
+    log.rssi_seq[1] = 140;
+    log.rssi_seq[2] = 140;
+    log.rssi_seq_len = 3;
+    log.rssi_seq_idx = 0;
+    log.count = 0;
+    bc.calls = 0;
+    assert(!drv.transmit_frame_lbt(frame, 108, 10, -85, 3, backoff_cb, &bc));
+    assert(bc.calls == 2);
+    for (int i = 0; i < log.count; ++i) {
+        assert(log.opcodes[i] != v2v_esp32::kCmdSetTx);
+    }
+}
+
+void test_crypto_64_peer_capacity() {
+    v2v_esp32::Esp32HalContext ctx{};
+    assert(ctx.crypto.init(v2v_esp32::CryptoBackend::MbedTls));
+    assert(ctx.crypto.generate_ephemeral_keypair(0x70000001U));
+
+    // Concurrent MbedTls short-lock helpers round-trip
+    uint8_t priv_d[32]{};
+    uint8_t pub_65[65]{};
+    assert(ctx.crypto.snapshot_local_privkey(priv_d));
+    assert(ctx.crypto.lookup_peer_pubkey(0x70000001U, pub_65));
+    assert(pub_65[0] == 0x04);
+
+    v2v::V2VPacket pkt{};
+    pkt.version_flags = v2v::pack_version_flags(1, false, true);
+    pkt.pseudonym_id = 0x70000001U;
+    pkt.seq_num = 3;
+    assert(ctx.crypto.sign_packet_mbedtls_with_privkey(pkt.pseudonym_id, priv_d, &pkt));
+    assert(ctx.crypto.verify_packet_mbedtls_with_pubkey(&pkt, pub_65));
+
+    // Fill remaining 63 slots (total 64)
+    uint8_t peer_pub[65]{};
+    peer_pub[0] = 0x04;
+    for (uint32_t i = 0; i < 63; ++i) {
+        peer_pub[1] = static_cast<uint8_t>(i);
+        assert(ctx.crypto.register_peer_pubkey(0x71000000U + i, peer_pub));
+        assert(ctx.crypto.lookup_peer_pubkey(0x71000000U + i, pub_65));
+    }
+    assert(!ctx.crypto.register_peer_pubkey(0x72000000U, peer_pub)); // 65th rejected
+
+    // Esp32HalContext::reset() clears state cleanly
+    ctx.alert_count = 5;
+    ctx.last_alert_level = v2v::AlertLevel::Critical;
+    ctx.reset();
+    assert(ctx.alert_count == 0);
+    assert(ctx.last_alert_level == v2v::AlertLevel::None);
+    assert(!ctx.crypto.snapshot_local_privkey(priv_d));
+    assert(!ctx.crypto.lookup_peer_pubkey(0x70000001U, pub_65));
 }
 
 } // namespace
 
 int main() {
     test_sx1262_sequence();
+    test_sx1262_300kbps_and_lbt();
     test_gnss_nmea_and_ubx();
     test_imu_baro_and_crypto_hal();
     test_atecc608c_framing_and_rotation();
+    test_crypto_64_peer_capacity();
     std::printf("ALL_TEST_ESP32_HAL_PASSED\n");
     return 0;
 }

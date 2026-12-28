@@ -4,11 +4,11 @@
   "kpis": {
     "tpr": 1.0,
     "fpr": 0.0,
-    "max_hot_path_us": 3753.0,
-    "p99_hot_path_us": 9.0,
-    "max_e2e_latency_ms": 65.5,
+    "max_hot_path_us": 6853.0,
+    "p99_hot_path_us": 6.0,
+    "max_e2e_latency_ms": 71.37719215345169,
     "ecdsa_savings": 1.0,
-    "peak_cbr": 0.11550000309944153,
+    "peak_cbr": 0.2700999975204468,
     "security_rejection_rate": 1.0,
     "heap_allocs": 0,
     "static_ram_bytes": 0
@@ -18,13 +18,13 @@
       "tpr": 1.0,
       "hits": 100,
       "runs": 100,
-      "mean_latency_ms": 65.5
+      "mean_latency_ms": 65.60727630981093
     },
     "S2": {
       "tpr": 1.0,
       "hits": 100,
       "runs": 100,
-      "mean_latency_ms": 65.5
+      "mean_latency_ms": 65.98938626655038
     },
     "S3": {
       "fpr": 0.0,
@@ -35,7 +35,7 @@
       "tpr": 1.0,
       "hits": 100,
       "runs": 100,
-      "mean_latency_ms": 65.5
+      "mean_latency_ms": 63.720925799456396
     },
     "S5": {
       "fpr": 0.0,
@@ -46,7 +46,7 @@
       "tpr": 1.0,
       "hits": 50,
       "runs": 50,
-      "mean_latency_ms": 65.5
+      "mean_latency_ms": 64.5159714395143
     },
     "S6_safe": {
       "fpr": 0.0,
@@ -54,15 +54,32 @@
       "runs": 50
     },
     "S7": {
-      "rx_packets": 100000,
+      "rx_packets": 334844,
       "ecdsa_calls": 0,
       "ecdsa_savings": 1.0,
-      "peak_cbr": 0.11550000309944153
+      "peak_cbr": 0.2700999975204468
     },
     "S8": {
       "attack_packets": 20000,
       "attack_corruptions": 0,
       "rejection_rate": 1.0
+    },
+    "S9_50car": {
+      "tpr": 1.0,
+      "hits": 10,
+      "runs": 10,
+      "mean_latency_ms": 63.74177083468086,
+      "max_latency_ms": 68.04416680673421,
+      "peak_cbr": 0.2775000035762787,
+      "min_tx_power_dbm": 0,
+      "max_n_active": 49
+    },
+    "S10_100car": {
+      "runs": 5,
+      "rx_packets": 157642,
+      "peak_cbr": 0.2923000156879425,
+      "min_tx_power_dbm": 0,
+      "max_n_active": 78
     }
   }
 }

@@ -1,7 +1,4 @@
-.projectmem/events.jsonl
-.projectmem/watch.pid
-.projectmem/watch.log
-.projectmem/structure.json
+.projectmem/
 .agent/
 .codegraph/
 build/
@@ -11,4 +8,5 @@ __pycache__/
 firmware/build/
 firmware/build_*/
 firmware/sdkconfig
+sim/output/
 

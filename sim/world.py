@@ -17,6 +17,7 @@ from sim.rf_channel import (
     CornerObstacle,
     PendingTransmission,
     compute_rx_power_dbm,
+    is_channel_busy_at,
     resolve_rx_collisions,
 )
 from sim.sensor_noise import BaroNoiseModel, GnssNoiseModel, ImuNoiseModel
@@ -117,6 +118,7 @@ class ScenarioSpec:
     attacks: list[AttackInjection] = field(default_factory=list)
     gnss_sigma_m: float = 2.0
     verify_peer_id: int | None = None
+    stagger_gnss_max_ms: float = 0.0
 
 
 @dataclass
@@ -140,6 +142,8 @@ class SimRunResult:
     attack_packets: int
     attack_alerts_or_corruptions: int
     steps1_7_samples_us: list[float] = field(default_factory=list)
+    min_tx_power_dbm: int = 22
+    max_n_active: int = 0
 
 
 def run_simulation(spec: ScenarioSpec, seed: int, base_cfg: V2VSimConfig | None = None) -> SimRunResult:
@@ -157,16 +161,23 @@ def run_simulation(spec: ScenarioSpec, seed: int, base_cfg: V2VSimConfig | None 
     baro_models = [BaroNoiseModel(rng) for _ in range(spec.num_nodes)]
 
     pending_rf: list[PendingTransmission] = []
+    recent_rf: list[PendingTransmission] = []
     alerts: list[AlertEvent] = []
     steps1_7_samples_us: list[float] = []
     total_rx = 0
     peak_cbr = 0.0
+    min_tx_power_dbm = 22
+    max_n_active = 0
     attack_idx = 0
     sorted_attacks = sorted(spec.attacks, key=lambda a: a.time_ms)
     attack_alerts_or_corruptions = 0
 
     total_steps = int(round(spec.duration_s * 100.0))
     t0_ms = 10000  # Start at 10,000 ms to avoid unsigned underflow near 0
+
+    if spec.stagger_gnss_max_ms > 0.0:
+        for gm in gnss_models:
+            gm.next_gnss_ms = float(t0_ms) + float(rng.uniform(0.0, spec.stagger_gnss_max_ms))
 
     try:
         for step in range(total_steps + 1):
@@ -207,7 +218,19 @@ def run_simulation(spec: ScenarioSpec, seed: int, base_cfg: V2VSimConfig | None 
                 nodes[i].step_sensors(vin, now_us)
                 tx_frames = nodes[i].poll_tx(now_ms, now_us)
                 for raw_bytes, tx_pwr, _ in tx_frames:
+                    tx_start_ms = float(now_ms)
+                    tx_clear = False
+                    for attempt in range(3):
+                        if not is_channel_busy_at(i, tx_start_ms, pending_rf):
+                            tx_clear = True
+                            break
+                        if attempt + 1 < 3:
+                            tx_start_ms += float(rng.uniform(1.0, 4.0))
+                    if not tx_clear:
+                        continue
+                    min_tx_power_dbm = min(min_tx_power_dbm, int(tx_pwr))
                     tx_pos = (st.x, st.y, st.z)
+                    rx_end_ms = tx_start_ms + PACKET_AIRTIME_MS
                     for j in range(spec.num_nodes):
                         if j == i:
                             continue
@@ -217,11 +240,12 @@ def run_simulation(spec: ScenarioSpec, seed: int, base_cfg: V2VSimConfig | None 
                             PendingTransmission(
                                 tx_idx=i,
                                 rx_idx=j,
-                                tx_start_ms=float(now_ms),
-                                rx_end_ms=float(now_ms) + PACKET_AIRTIME_MS,
+                                tx_start_ms=tx_start_ms,
+                                rx_end_ms=rx_end_ms,
                                 rx_power_dbm=rx_pwr,
                                 raw_bytes=raw_bytes,
                                 is_attack=False,
+                                gen_ms=float(now_ms),
                             )
                         )
 
@@ -246,7 +270,9 @@ def run_simulation(spec: ScenarioSpec, seed: int, base_cfg: V2VSimConfig | None 
             due = [tr for tr in pending_rf if tr.rx_end_ms <= float(now_ms) + 1e-6]
             if due:
                 pending_rf = [tr for tr in pending_rf if tr.rx_end_ms > float(now_ms) + 1e-6]
-                survivors = resolve_rx_collisions(due)
+                survivors = resolve_rx_collisions(due, interferers=due + pending_rf + recent_rf)
+                recent_rf.extend(due)
+                recent_rf = [tr for tr in recent_rf if tr.rx_end_ms > float(now_ms) - 20.0]
                 for tr in survivors:
                     rx_node = nodes[tr.rx_idx]
                     had_verified = (
@@ -263,6 +289,8 @@ def run_simulation(spec: ScenarioSpec, seed: int, base_cfg: V2VSimConfig | None 
                     steps1_7_samples_us.append(st_after.last_steps1_7_ns / 1000.0)
                     if st_after.cbr > peak_cbr:
                         peak_cbr = st_after.cbr
+                    if int(st_after.n_active) > max_n_active:
+                        max_n_active = int(st_after.n_active)
 
                     if tr.is_attack:
                         corrupted = had_verified and (not rx_node.has_verified_peer(spec.verify_peer_id))
@@ -272,15 +300,18 @@ def run_simulation(spec: ScenarioSpec, seed: int, base_cfg: V2VSimConfig | None 
                     if alert.triggered:
                         ecdsa_added = 60.0 if st_after.ecdsa_calls > prev_ecdsa else 0.0
                         delivered_ms = tr.rx_end_ms + ecdsa_added
+                        origin_ms = tr.gen_ms if tr.gen_ms is not None else tr.tx_start_ms
                         alerts.append(
                             AlertEvent(
                                 rx_idx=tr.rx_idx,
                                 peer_id=int(alert.peer_id),
                                 delivered_ms=delivered_ms - float(t0_ms),
-                                e2e_latency_ms=delivered_ms - tr.tx_start_ms,
+                                e2e_latency_ms=delivered_ms - origin_ms,
                                 is_attack=tr.is_attack,
                             )
                         )
+            elif recent_rf:
+                recent_rf = [tr for tr in recent_rf if tr.rx_end_ms > float(now_ms) - 20.0]
 
         total_ecdsa = sum(n.get_stats().ecdsa_calls for n in nodes)
         total_heap = sum(n.get_stats().heap_allocs for n in nodes)
@@ -288,6 +319,8 @@ def run_simulation(spec: ScenarioSpec, seed: int, base_cfg: V2VSimConfig | None 
             st = n.get_stats()
             if st.cbr > peak_cbr:
                 peak_cbr = st.cbr
+            if int(st.n_active) > max_n_active:
+                max_n_active = int(st.n_active)
     finally:
         for n in nodes:
             n.close()
@@ -305,4 +338,6 @@ def run_simulation(spec: ScenarioSpec, seed: int, base_cfg: V2VSimConfig | None 
         attack_packets=len(sorted_attacks),
         attack_alerts_or_corruptions=attack_alerts_or_corruptions,
         steps1_7_samples_us=steps1_7_samples_us,
+        min_tx_power_dbm=min_tx_power_dbm,
+        max_n_active=max_n_active,
     )

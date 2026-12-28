@@ -25,6 +25,16 @@ bool RelayQueue::push(const V2VPacket& pkt) {
     return true;
 }
 
+bool RelayQueue::peek(V2VPacket* out) const {
+    if (count <= 0) {
+        return false;
+    }
+    if (out) {
+        *out = frames[head];
+    }
+    return true;
+}
+
 bool RelayQueue::pop(V2VPacket* out) {
     if (count <= 0) {
         return false;
@@ -53,33 +63,13 @@ AlertLevel level_from_tcpa(float tcpa_s) {
     return AlertLevel::Advisory;
 }
 
-void maybe_queue_relay(const V2VPacket& pkt, uint32_t now_ms, const V2VConfig& cfg,
-                       const V2VHalOps& hal, NeighborTable& neighbors,
-                       TtlRelayRing& relay_ring, NegativeCryptoCache& neg_cache,
-                       RelayQueue& relay_queue, bool already_verified,
-                       bool* out_ecdsa_called) {
+void enqueue_verified_relay(const V2VPacket& pkt, const V2VConfig& cfg,
+                            TtlRelayRing& relay_ring, RelayQueue& relay_queue) {
     if (!cfg.enable_ttl_relay || pkt_is_scalar(pkt.version_flags) || !pkt_has_ttl(pkt.version_flags)) {
         return;
     }
     if (relay_ring.seen(pkt.pseudonym_id, pkt.seq_num)) {
         return;
-    }
-    if (!already_verified) {
-        if (neg_cache.contains(pkt, now_ms)) {
-            return;
-        }
-        bool ok = hal.crypto_verify_ecdsa ? hal.crypto_verify_ecdsa(hal.user_ctx, &pkt) : false;
-        if (out_ecdsa_called) {
-            *out_ecdsa_called = true;
-        }
-        if (!ok) {
-            neg_cache.insert(pkt, now_ms);
-            return;
-        }
-        const NeighborEntry* prior = neighbors.find_const(pkt.pseudonym_id);
-        if (!check_physics_plausibility(pkt, prior, cfg)) {
-            return;
-        }
     }
     V2VPacket relayed = pkt;
     relayed.version_flags = static_cast<uint8_t>(relayed.version_flags & ~kFlagTtlRelay);
@@ -198,7 +188,7 @@ void commit_verified_entry(NeighborEntry* e, const V2VPacket& pkt, uint32_t now_
 
 } // namespace
 
-RxAlertResult process_rx_packet(
+RxHotpathCandidate evaluate_rx_hotpath(
     const V2VPacket& pkt,
     uint32_t now_ms,
     uint32_t self_id,
@@ -208,53 +198,57 @@ RxAlertResult process_rx_packet(
     const V2VHalOps& hal,
     NeighborTable& neighbors,
     ExactFrameRing& exact_ring,
-    TtlRelayRing& relay_ring,
-    NegativeCryptoCache& neg_cache,
-    CongestionController& congestion,
-    RelayQueue& relay_queue) {
+    const TtlRelayRing& relay_ring,
+    const NegativeCryptoCache& neg_cache,
+    CongestionController& congestion) {
 
-    RxAlertResult res{};
-    uint64_t t0_ns = read_ns(hal);
+    RxHotpathCandidate cand{};
+    cand.pkt = pkt;
+    cand.rx_now_ms = now_ms;
+    cand.t0_ns = read_ns(hal);
+    RxAlertResult& res = cand.immediate_result;
 
     congestion.record_airtime(now_ms);
     congestion.record_sender(pkt.pseudonym_id, now_ms);
 
     if (pkt_version(pkt.version_flags) != kProtocolVersion || pkt.pseudonym_id == self_id) {
-        res.steps1_7_ns = read_ns(hal) - t0_ns;
+        res.steps1_7_ns = read_ns(hal) - cand.t0_ns;
         res.total_rx_ns = res.steps1_7_ns;
-        return res;
+        return cand;
     }
 
     NeighborEntry* existing = neighbors.find(pkt.pseudonym_id, now_ms);
 
     // Step 1: Freshness & Replay Gate
     if (!check_freshness(now_ms, pkt.timestamp_ms)) {
-        res.steps1_7_ns = read_ns(hal) - t0_ns;
+        res.steps1_7_ns = read_ns(hal) - cand.t0_ns;
         res.total_rx_ns = res.steps1_7_ns;
-        return res;
+        return cand;
     }
     if (existing != nullptr && existing->verified_valid && !check_verified_replay(*existing, pkt.seq_num)) {
-        res.steps1_7_ns = read_ns(hal) - t0_ns;
+        res.steps1_7_ns = read_ns(hal) - cand.t0_ns;
         res.total_rx_ns = res.steps1_7_ns;
-        return res;
+        return cand;
     }
 
     uint32_t frame_hash = fnv1a_32(reinterpret_cast<const uint8_t*>(&pkt), 38);
     if (exact_ring.is_duplicate(pkt.pseudonym_id, pkt.seq_num, frame_hash, now_ms)) {
-        res.steps1_7_ns = read_ns(hal) - t0_ns;
+        res.steps1_7_ns = read_ns(hal) - cand.t0_ns;
         res.total_rx_ns = res.steps1_7_ns;
-        return res;
+        return cand;
     }
+    cand.frame_hash = frame_hash;
 
     // Scalar UWB mode (mode == 1)
     if (pkt_is_scalar(pkt.version_flags)) {
+        cand.is_scalar = true;
         float host_alt_m = host.valid ? (static_cast<float>(host.alt0_cm) * 0.01f + host.pz_m) : 0.0f;
         float peer_alt_m = static_cast<float>(pkt.alt_cm) * 0.01f;
         if (!cfg.drone_3d_mode && host.valid && std::fabs(peer_alt_m - host_alt_m) > 7.0f) {
             neighbors.evict_if_unverified(pkt.pseudonym_id);
-            res.steps1_7_ns = read_ns(hal) - t0_ns;
+            res.steps1_7_ns = read_ns(hal) - cand.t0_ns;
             res.total_rx_ns = res.steps1_7_ns;
-            return res;
+            return cand;
         }
 
         ScalarUwbSample uwb{};
@@ -266,9 +260,9 @@ RxAlertResult process_rx_packet(
             e->soft_valid = true;
             e->soft_seen_ms = now_ms;
             exact_ring.record(pkt.pseudonym_id, pkt.seq_num, frame_hash, now_ms);
-            res.steps1_7_ns = read_ns(hal) - t0_ns;
+            res.steps1_7_ns = read_ns(hal) - cand.t0_ns;
             res.total_rx_ns = res.steps1_7_ns;
-            return res;
+            return cand;
         }
 
         bool threat = false;
@@ -284,7 +278,7 @@ RxAlertResult process_rx_packet(
             threat = true;
         }
 
-        res.steps1_7_ns = read_ns(hal) - t0_ns;
+        res.steps1_7_ns = read_ns(hal) - cand.t0_ns;
 
         if (!threat) {
             NeighborEntry* e = neighbors.upsert_or_alloc(pkt.pseudonym_id, now_ms);
@@ -294,48 +288,27 @@ RxAlertResult process_rx_packet(
             e->soft_valid = true;
             e->soft_seen_ms = now_ms;
             exact_ring.record(pkt.pseudonym_id, pkt.seq_num, frame_hash, now_ms);
-            res.total_rx_ns = read_ns(hal) - t0_ns;
-            return res;
+            res.total_rx_ns = read_ns(hal) - cand.t0_ns;
+            return cand;
         }
 
         if (neg_cache.contains(pkt, now_ms)) {
-            res.total_rx_ns = read_ns(hal) - t0_ns;
-            return res;
+            res.total_rx_ns = read_ns(hal) - cand.t0_ns;
+            return cand;
         }
-        bool sig_ok = hal.crypto_verify_ecdsa ? hal.crypto_verify_ecdsa(hal.user_ctx, &pkt) : false;
-        res.ecdsa_called = true;
-        if (!sig_ok) {
-            neg_cache.insert(pkt, now_ms);
-            res.total_rx_ns = read_ns(hal) - t0_ns;
-            return res;
-        }
-        const NeighborEntry* prior = neighbors.find_const(pkt.pseudonym_id);
-        if (!check_scalar_plausibility(pkt, prior, cfg)) {
-            res.total_rx_ns = read_ns(hal) - t0_ns;
-            return res;
-        }
-
-        NeighborEntry* e = neighbors.upsert_or_alloc(pkt.pseudonym_id, now_ms);
-        commit_verified_entry(e, pkt, now_ms, uwb.range_m, cfg.d_min_m);
-        exact_ring.record(pkt.pseudonym_id, pkt.seq_num, frame_hash, now_ms);
-
-        AlertLevel lvl = level_from_tcpa(tcpa);
-        res.triggered = true;
-        res.level = lvl;
-        res.peer_id = pkt.pseudonym_id;
-        res.tcpa_s = tcpa;
-        res.dcpa_m = dcpa;
-        if (hal.alert_trigger) {
-            hal.alert_trigger(hal.user_ctx, lvl, pkt.pseudonym_id, tcpa, dcpa);
-        }
-        res.total_rx_ns = read_ns(hal) - t0_ns;
-        return res;
+        cand.needs_verify = true;
+        cand.is_relay_only = false;
+        cand.dist_m = uwb.range_m;
+        cand.d_thresh_m = cfg.d_min_m;
+        cand.tcpa_s = tcpa;
+        cand.dcpa_m = dcpa;
+        return cand;
     }
 
     if (!host.valid) {
-        res.steps1_7_ns = read_ns(hal) - t0_ns;
+        res.steps1_7_ns = read_ns(hal) - cand.t0_ns;
         res.total_rx_ns = res.steps1_7_ns;
-        return res;
+        return cand;
     }
 
     // Step 2: Local ENU Projection
@@ -353,9 +326,9 @@ RxAlertResult process_rx_packet(
     // Step 3: Vertical Switchback Gate (Ground Mode only)
     if (!cfg.drone_3d_mode && std::fabs(rz) > 7.0f) {
         neighbors.evict_if_unverified(pkt.pseudonym_id);
-        res.steps1_7_ns = read_ns(hal) - t0_ns;
+        res.steps1_7_ns = read_ns(hal) - cand.t0_ns;
         res.total_rx_ns = res.steps1_7_ns;
-        return res;
+        return cand;
     }
 
     // Step 4: Speed-Adaptive Distance Gate
@@ -379,9 +352,9 @@ RxAlertResult process_rx_packet(
     float d_thresh = std::max(cfg.d_min_m, v_rel * cfg.t_horizon_s + cfg.d_margin_m);
     if (d > d_thresh) {
         neighbors.evict_if_unverified(pkt.pseudonym_id);
-        res.steps1_7_ns = read_ns(hal) - t0_ns;
+        res.steps1_7_ns = read_ns(hal) - cand.t0_ns;
         res.total_rx_ns = res.steps1_7_ns;
-        return res;
+        return cand;
     }
 
     // Step 5 & Step 6: Trajectory Prediction + Dynamic Safety Radius
@@ -503,7 +476,7 @@ RxAlertResult process_rx_packet(
     }
 
     // Step 7: Measure hot-path latency
-    res.steps1_7_ns = read_ns(hal) - t0_ns;
+    res.steps1_7_ns = read_ns(hal) - cand.t0_ns;
 
     if (!threat) {
         NeighborEntry* e = neighbors.upsert_or_alloc(pkt.pseudonym_id, now_ms);
@@ -513,52 +486,137 @@ RxAlertResult process_rx_packet(
         e->soft_valid = true;
         e->soft_seen_ms = now_ms;
         exact_ring.record(pkt.pseudonym_id, pkt.seq_num, frame_hash, now_ms);
-        maybe_queue_relay(pkt, now_ms, cfg, hal, neighbors, relay_ring, neg_cache, relay_queue,
-                          false, &res.ecdsa_called);
-        res.total_rx_ns = read_ns(hal) - t0_ns;
+        if (cfg.enable_ttl_relay && !pkt_is_scalar(pkt.version_flags) && pkt_has_ttl(pkt.version_flags) &&
+            !relay_ring.seen(pkt.pseudonym_id, pkt.seq_num) && !neg_cache.contains(pkt, now_ms)) {
+            cand.needs_verify = true;
+            cand.is_relay_only = true;
+            cand.is_scalar = false;
+            cand.dist_m = d;
+            cand.d_thresh_m = d_thresh;
+            return cand;
+        }
+        res.total_rx_ns = read_ns(hal) - cand.t0_ns;
+        return cand;
+    }
+
+    // Step 8 gate: negative cache check before requesting async ECDSA
+    if (neg_cache.contains(pkt, now_ms)) {
+        res.total_rx_ns = read_ns(hal) - cand.t0_ns;
+        return cand;
+    }
+    cand.needs_verify = true;
+    cand.is_relay_only = false;
+    cand.is_scalar = false;
+    cand.dist_m = d;
+    cand.d_thresh_m = d_thresh;
+    cand.tcpa_s = tcpa;
+    cand.dcpa_m = dcpa;
+    return cand;
+}
+
+RxAlertResult finalize_rx_verified(
+    const RxHotpathCandidate& cand,
+    bool sig_ok,
+    uint32_t now_ms,
+    const V2VConfig& cfg,
+    const V2VHalOps& hal,
+    NeighborTable& neighbors,
+    ExactFrameRing& exact_ring,
+    TtlRelayRing& relay_ring,
+    NegativeCryptoCache& neg_cache,
+    RelayQueue& relay_queue) {
+
+    RxAlertResult res{};
+    res.steps1_7_ns = cand.immediate_result.steps1_7_ns;
+    res.ecdsa_called = true;
+
+    if (!sig_ok) {
+        neg_cache.insert(cand.pkt, now_ms);
+        res.total_rx_ns = read_ns(hal) - cand.t0_ns;
         return res;
     }
 
-    // Step 8: Verify-on-Demand Crypto
-    if (neg_cache.contains(pkt, now_ms)) {
-        res.total_rx_ns = read_ns(hal) - t0_ns;
+    // Async duplicate-window guard for relay-only candidates
+    if (cand.is_relay_only) {
+        if (relay_ring.seen(cand.pkt.pseudonym_id, cand.pkt.seq_num)) {
+            res.total_rx_ns = read_ns(hal) - cand.t0_ns;
+            return res;
+        }
+        const NeighborEntry* prior = neighbors.find_const(cand.pkt.pseudonym_id);
+        if (!check_physics_plausibility(cand.pkt, prior, cfg)) {
+            res.total_rx_ns = read_ns(hal) - cand.t0_ns;
+            return res;
+        }
+        enqueue_verified_relay(cand.pkt, cfg, relay_ring, relay_queue);
+        res.total_rx_ns = read_ns(hal) - cand.t0_ns;
         return res;
     }
-    bool sig_ok = hal.crypto_verify_ecdsa ? hal.crypto_verify_ecdsa(hal.user_ctx, &pkt) : false;
-    res.ecdsa_called = true;
-    if (!sig_ok) {
-        neg_cache.insert(pkt, now_ms);
-        res.total_rx_ns = read_ns(hal) - t0_ns;
+
+    // Async duplicate-window guard for threat candidates
+    NeighborEntry* existing = neighbors.find(cand.pkt.pseudonym_id, now_ms);
+    if ((existing != nullptr && existing->verified_valid && !check_verified_replay(*existing, cand.pkt.seq_num)) ||
+        exact_ring.is_duplicate(cand.pkt.pseudonym_id, cand.pkt.seq_num, cand.frame_hash, now_ms)) {
+        res.total_rx_ns = read_ns(hal) - cand.t0_ns;
         return res;
     }
 
     // Step 9: Physics Plausibility Check
-    const NeighborEntry* prior = neighbors.find_const(pkt.pseudonym_id);
-    if (!check_physics_plausibility(pkt, prior, cfg)) {
-        res.total_rx_ns = read_ns(hal) - t0_ns;
+    const NeighborEntry* prior = neighbors.find_const(cand.pkt.pseudonym_id);
+    bool plausible = cand.is_scalar
+                         ? check_scalar_plausibility(cand.pkt, prior, cfg)
+                         : check_physics_plausibility(cand.pkt, prior, cfg);
+    if (!plausible) {
+        res.total_rx_ns = read_ns(hal) - cand.t0_ns;
         return res;
     }
 
     // Step 10: Alert Output & Verified Track Update
-    NeighborEntry* e = neighbors.upsert_or_alloc(pkt.pseudonym_id, now_ms);
-    commit_verified_entry(e, pkt, now_ms, d, d_thresh);
-    exact_ring.record(pkt.pseudonym_id, pkt.seq_num, frame_hash, now_ms);
+    NeighborEntry* e = neighbors.upsert_or_alloc(cand.pkt.pseudonym_id, now_ms);
+    commit_verified_entry(e, cand.pkt, now_ms, cand.dist_m, cand.d_thresh_m);
+    exact_ring.record(cand.pkt.pseudonym_id, cand.pkt.seq_num, cand.frame_hash, now_ms);
 
-    AlertLevel lvl = level_from_tcpa(tcpa);
+    AlertLevel lvl = level_from_tcpa(cand.tcpa_s);
     res.triggered = true;
     res.level = lvl;
-    res.peer_id = pkt.pseudonym_id;
-    res.tcpa_s = tcpa;
-    res.dcpa_m = dcpa;
+    res.peer_id = cand.pkt.pseudonym_id;
+    res.tcpa_s = cand.tcpa_s;
+    res.dcpa_m = cand.dcpa_m;
 
     if (hal.alert_trigger) {
-        hal.alert_trigger(hal.user_ctx, lvl, pkt.pseudonym_id, tcpa, dcpa);
+        hal.alert_trigger(hal.user_ctx, lvl, cand.pkt.pseudonym_id, cand.tcpa_s, cand.dcpa_m);
     }
 
-    maybe_queue_relay(pkt, now_ms, cfg, hal, neighbors, relay_ring, neg_cache, relay_queue,
-                      true, &res.ecdsa_called);
-    res.total_rx_ns = read_ns(hal) - t0_ns;
+    if (!cand.is_scalar) {
+        enqueue_verified_relay(cand.pkt, cfg, relay_ring, relay_queue);
+    }
+    res.total_rx_ns = read_ns(hal) - cand.t0_ns;
     return res;
+}
+
+RxAlertResult process_rx_packet(
+    const V2VPacket& pkt,
+    uint32_t now_ms,
+    uint32_t self_id,
+    const HostKinematicState& host,
+    const ScalarUwbCache& uwb_cache,
+    const V2VConfig& cfg,
+    const V2VHalOps& hal,
+    NeighborTable& neighbors,
+    ExactFrameRing& exact_ring,
+    TtlRelayRing& relay_ring,
+    NegativeCryptoCache& neg_cache,
+    CongestionController& congestion,
+    RelayQueue& relay_queue) {
+
+    RxHotpathCandidate cand = evaluate_rx_hotpath(
+        pkt, now_ms, self_id, host, uwb_cache, cfg, hal,
+        neighbors, exact_ring, relay_ring, neg_cache, congestion);
+    if (!cand.needs_verify) {
+        return cand.immediate_result;
+    }
+    bool sig_ok = hal.crypto_verify_ecdsa ? hal.crypto_verify_ecdsa(hal.user_ctx, &cand.pkt) : false;
+    return finalize_rx_verified(
+        cand, sig_ok, now_ms, cfg, hal, neighbors, exact_ring, relay_ring, neg_cache, relay_queue);
 }
 
 } // namespace v2v
